@@ -11,8 +11,14 @@ install-time cuts, to be undone one at a time after the install:
   XHC1/XHC4 are left out: with all internal ports visible, recovery stalled on
   `busy timeout[1], (240s): 'IOUSBHostDevice'`. The full map is kept in `Tools/usbmap/UTBMap-full-Info.plist`.
   Add port 5 back first (Bluetooth) and see whether the stall returns.
-- **ECEnabler off** — turned off while bisecting the first stall, never shown to be guilty.
+- **ECEnabler re-enabled (2026-12-29)** — moved ahead of `SMCBatteryManager.kext` and re-enabled now that the old boot stall was traced to AMD xHCI interrupts (`XHCILagFix.kext`). Runtime debug flags (`phxdebug=1`, `-v`, `debug=0x100`, `keepsyms=1`, `msgbuf=1048576`) and OpenCore file logging (`AppleDebug`, `Target=67`) were also cleared for lower idle overhead.
 - **iGPU `device-id` spoof removed** — same reason. nullarc 0.4.0 matches `1002:15BF` itself.
+
+**Power & battery optimization (`Tools/power/`, added 2026-12-29):** see [`Tools/power/README.md`](Tools/power/README.md).
+Run `sudo bash Tools/power/power-audit.sh` on battery to measure live watts, wakeups and daemon loops, and
+`sudo bash Tools/power/tune-macos-power.sh --apply` (fully reversible via `--rollback`) to enable battery-mode `pmset`
+defaults, static 3200×2000 wallpaper (eliminates software 4K Aerial video decode on nullarc), quiet telemetry/Siri,
+and an event-driven zero-polling battery saver daemon (`120 Hz → 60 Hz` on battery + `taskpolicy -b` background throttling).
 
 **Native Wi-Fi + Bluetooth (2026-11-21; Wi-Fi verified after reboot, Bluetooth kexts updated afterwards):** this folder now has the ESP's state (PhxBringup on,
 `LauncherOption Full`, 3200×2000) plus:
@@ -65,7 +71,7 @@ removes such entries from the internal ESP again.
 | Fingerprint | FPC `10A5:9201` | ❌ Never works |
 | USB-C ×2 | USB 3.2 Gen 2, `GP19.XHC3`/`XHC4` (`1022:15C0`/`15C1`) | ✅ USB once mapped; ❌ no video out yet (nullarc) |
 | USB4 / TB | — | Not on this model: `NHI0`/`NHI1` exist in the DSDT only, no device on the PCI bus |
-| Battery | `EC0` + `BATT` | ✅ SMCBatteryManager (ECEnabler currently off, see Status) |
+| Battery | `EC0` + `BATT` | ✅ SMCBatteryManager + ECEnabler (`Tools/power/power-audit.sh` verifies `ExternalConnected` & live wattage) |
 
 ## What changed vs. the Firebat EFI
 
