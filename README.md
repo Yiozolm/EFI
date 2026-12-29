@@ -14,7 +14,7 @@ install-time cuts, to be undone one at a time after the install:
 - **ECEnabler re-enabled (2026-12-29)** — moved ahead of `SMCBatteryManager.kext` and re-enabled now that the old boot stall was traced to AMD xHCI interrupts (`XHCILagFix.kext`). Runtime debug flags (`phxdebug=1`, `-v`, `debug=0x100`, `keepsyms=1`, `msgbuf=1048576`) and OpenCore file logging (`AppleDebug`, `Target=67`) were also cleared for lower idle overhead.
 - **iGPU `device-id` spoof removed** — same reason. nullarc 0.4.0 matches `1002:15BF` itself.
 
-**Power & battery optimization (`Tools/power/`, added 2026-12-29):** see [`Tools/power/README.md`](Tools/power/README.md).
+**Power & battery optimization (`Tools/power/`, added 2026-12-29):** see [`Tools/power/README.md`](Tools/power/README.md) (or [`Tools/power/AGENT-RUNBOOK.md`](Tools/power/AGENT-RUNBOOK.md) for an agent-executable step-by-step runbook).
 Run `sudo bash Tools/power/power-audit.sh` on battery to measure live watts, wakeups and daemon loops, and
 `sudo bash Tools/power/tune-macos-power.sh --apply` (fully reversible via `--rollback`) to enable battery-mode `pmset`
 defaults, static 3200×2000 wallpaper (eliminates software 4K Aerial video decode on nullarc), quiet telemetry/Siri,
