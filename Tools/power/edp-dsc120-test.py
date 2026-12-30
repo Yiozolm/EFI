@@ -461,20 +461,29 @@ class PhxMMIO:
             return [0] * length
         if not self.phxaux:
             raise RuntimeError("phxaux binary not found")
-        out = subprocess.check_output([self.phxaux, "read", f"0x{addr:x}", str(length)], text=True)
-        rhs = out.strip().split(":")[-1]
-        vals = [int(x, 16) for x in re.findall(r"\b[0-9a-fA-F]{2}\b", rhs)]
-        if len(vals) < length:
-            raise RuntimeError(f"dpcd_read 0x{addr:x} len={length} returned: {out.strip()}")
-        return vals[:length]
+        last_err = None
+        for attempt in range(6):
+            r = subprocess.run([self.phxaux, "read", f"0x{addr:x}", str(length)], capture_output=True, text=True)
+            if r.returncode == 0:
+                rhs = r.stdout.strip().split(":")[-1]
+                vals = [int(x, 16) for x in re.findall(r"\b[0-9a-fA-F]{2}\b", rhs)]
+                if len(vals) >= length:
+                    return vals[:length]
+            last_err = (r.stdout + " " + r.stderr).strip()
+            time.sleep(0.02)
+        raise RuntimeError(f"dpcd_read 0x{addr:x} len={length} failed after retries: {last_err}")
 
     def dpcd_write(self, addr: int, val: int) -> bool:
         if self.dry_run:
             return True
         if not self.phxaux:
             raise RuntimeError("phxaux binary not found")
-        r = subprocess.run([self.phxaux, "write", f"0x{addr:x}", f"0x{val:02x}"], capture_output=True, text=True)
-        return r.returncode == 0
+        for _ in range(6):
+            r = subprocess.run([self.phxaux, "write", f"0x{addr:x}", f"0x{val:02x}"], capture_output=True, text=True)
+            if r.returncode == 0:
+                return True
+            time.sleep(0.02)
+        return False
 
 
 def power_on_dcn_blocks(mm: PhxMMIO, domains: tuple[int, ...]) -> None:
@@ -498,6 +507,8 @@ def dp_blank(mm: PhxMMIO) -> None:
                 break
             time.sleep(0.001)
     mm.update(REG_DIG0_FIFO_CTRL0, 0x1, 0x0)
+    if not mm.dry_run:
+        time.sleep(0.01)
 
 
 def dig_enable_fifo(mm: PhxMMIO, output_pixel_mode: int) -> None:
@@ -574,17 +585,30 @@ def program_dsc_instance(mm: PhxMMIO, base: int, pps_regs: list[int], dsc_cfg: d
 
 
 def write_vpg_pps_sdp(mm: PhxMMIO, pps128: bytes) -> None:
-    """Load 128-byte VESA DSC PPS SDP into VPG0 GSP11..14 (exact Linux enc3_dp_set_dsc_pps_info_packet)."""
+    """Load 128-byte VESA DSC PPS SDP into VPG0 GSP11..14 (exact Linux enc3_dp_set_dsc_pps_info_packet).
+
+    CRITICAL: PhxBringup ioctl 108 (wreg) performs a post-write MMIO readback, which triggers
+    a second auto-increment on VPG_GENERIC_PACKET_DATA (0x5529). Therefore we MUST explicitly
+    re-write VPG_GENERIC_PACKET_ACCESS_CTRL (0x5528) with (pkt_idx * 9 + word_idx) before
+    every single word write and verify exact readback!
+    """
     mm.update(REG_DIG0_AFMT_CNTL, 0x1, 0x1)  # AFMT_AUDIO_CLOCK_EN = 1
     mm.update(REG_DP0_SEC_CNTL2, 1 << 28, 1 << 28)  # DP_SEC_GSP11_PPS = 1
     hb = struct.unpack("<I", bytes([0x00, 0x10, 127, 0x00]))[0]  # HB1=0x10 (PPS), HB2=127 (128B)
     for chunk in range(4):
         pkt_idx = 11 + chunk
+        base_idx = pkt_idx * 9
         mm.wreg(REG_VPG0_STATUS, 0x10, save=False)  # VPG_GENERIC_CONFLICT_CLR
-        mm.wreg(REG_VPG0_PKT_ACCESS, pkt_idx * 9, save=False)
-        mm.wreg(REG_VPG0_PKT_DATA, hb, save=False)
-        for w in struct.unpack_from("<8I", pps128, chunk * 32):
+        words = [hb, *struct.unpack_from("<8I", pps128, chunk * 32)]
+        for widx, w in enumerate(words):
+            mm.wreg(REG_VPG0_PKT_ACCESS, base_idx + widx, save=False)
             mm.wreg(REG_VPG0_PKT_DATA, w, save=False)
+        if not mm.dry_run:
+            for widx, expected in enumerate(words):
+                mm.wreg(REG_VPG0_PKT_ACCESS, base_idx + widx, save=False)
+                got = mm.rreg(REG_VPG0_PKT_DATA)
+                if got != expected:
+                    raise RuntimeError(f"VPG0 GSP{pkt_idx}[{widx}] verify mismatch: wrote 0x{expected:08x}, read 0x{got:08x}")
         mm.wreg(REG_VPG0_GSP_IMM_UPD, 1 << pkt_idx, save=False)
 
     # GSP11 line 2, DP_SEC_GSP11_ENABLE=1 (preserve MSO bits [3:0]=0xf); VBID[6] line 3 (> PPS line)
@@ -600,11 +624,19 @@ def clone_pipe0_to_odm2(mm: PhxMMIO) -> None:
     mm.wreg(REG_DCHUBBUB_DET0_CTRL, 6)
     mm.wreg(REG_DCHUBBUB_DET1_CTRL, 6)
 
-    # 1. Clone all live non-zero HUBP0/HUBPREQ0/HUBPRET0 registers -> HUBP1 (+0xDC)
+    # 1. Clone all live non-zero HUBP0/HUBPREQ0/HUBPRET0 registers -> HUBP1 (+0xDC).
+    # CRITICAL DCN hardware rule (hubp2_program_surface_flip_and_addr):
+    #   PRIMARY_SURFACE_ADDRESS_HIGH (0x3ACB) MUST be written BEFORE PRIMARY_SURFACE_ADDRESS
+    #   (0x3ACA), because writing LOW triggers the surface address latch into EARLIEST_INUSE!
+    #   Writing LOW before HIGH on a freshly powered-up HUBP1 (where HIGH resets to 0) latches
+    #   address 0x0 and leaves the right half solid white!
     hubp0_regs = (
         0x3AA5, 0x3AA7, 0x3AB1, 0x3AB4, 0x3AB6, 0x3ABE,
-        0x3AC7, 0x3ACA, 0x3ACB, 0x3ACE, 0x3ACF, 0x3ADB, 0x3ADC, 0x3AE0, 0x3AE6, 0x3AE9, 0x3AEB,
-        0x3AEC, 0x3AF4, 0x3B04, 0x3B08, 0x3B09, 0x3B0A, 0x3B1E, 0x3B2C,
+        0x3AC7, 0x3ADB, 0x3ADC, 0x3AE0, 0x3AE9, 0x3AEB,
+        0x3AEC, 0x3AF4, 0x3B04, 0x3B05, 0x3B06, 0x3B08, 0x3B09, 0x3B0A,
+        0x3B0B, 0x3B0D, 0x3B12, 0x3B13, 0x3B16, 0x3B17, 0x3B1D, 0x3B1E, 0x3B2C,
+        # Surface addresses LAST, strictly HIGH before LOW so LOW latches the full 48-bit address:
+        0x3ACF, 0x3ACE, 0x3ACB, 0x3ACA,
     )
     for r0 in hubp0_regs:
         mm.wreg(r0 + HUBP_STRIDE, mm.rreg(r0), save=False)
@@ -616,6 +648,9 @@ def clone_pipe0_to_odm2(mm: PhxMMIO) -> None:
     mm.wreg(REG_HUBP0_PRI_VIEWPORT_DIM + HUBP_STRIDE, half_dim, save=False)
     mm.wreg(REG_HUBP0_SEC_VIEWPORT_DIM + HUBP_STRIDE, half_dim, save=False)
     mm.wreg(REG_HUBP0_DCHUBP_CNTL + HUBP_STRIDE, mm.rreg(REG_HUBP0_DCHUBP_CNTL) & ~0x5, save=False)
+    # Re-trigger atomic HIGH->LOW surface latch after viewport & HUBP_CNTL are unblanked
+    mm.wreg(0x3ACB + HUBP_STRIDE, mm.rreg(0x3ACB), save=False)
+    mm.wreg(0x3ACA + HUBP_STRIDE, mm.rreg(0x3ACA), save=False)
 
     # 2. Clone live non-zero DPP0 (DPP_TOP0 + CNVC_CFG0 + DSCL0 + CM0) -> DPP1 (+0x16B)
     dpp0_regs = (
@@ -686,13 +721,16 @@ def dump_telemetry(mm: PhxMMIO, label: str) -> None:
     det0 = mm.rreg(REG_DCHUBBUB_DET0_CTRL)
     det1 = mm.rreg(REG_DCHUBBUB_DET1_CTRL)
     dscc0_int = mm.rreg(DSC0_BASE + DSC_OFF_INT_CTRL)
+    dscc1_int = mm.rreg(DSC1_BASE + DSC_OFF_INT_CTRL)
+    cif1 = mm.rreg(DSC1_BASE + DSC_OFF_CIF_CFG0)
     mpc0 = mm.rreg(REG_MPC_OUT0_MUX)
+    mpc1 = mm.rreg(REG_MPC_OUT1_MUX)
     dpcd_160 = mm.dpcd_read(0x160, 1)[0]
     dpcd_202 = mm.dpcd_read(0x202, 3)
     dpcd_280 = mm.dpcd_read(0x280, 2)
     print(f"  [{label}] measured={hz:.2f} Hz  DP_VID_M/N=0x{dp_m:x}/0x{dp_n:x}  VID_STREAM=0x{dp_st:x}  DET0/1=0x{det0:x}/0x{det1:x}")
     print(f"  [{label}] OPTC_UF={(optc_glb>>10)&1}  DIO_ERR={dio_err}(cnt={dio_cnt})  STEER_FIFO=0x{steer:08x}(ovf={(steer>>4)&1},tu_ovf={(steer>>8)&1})  "
-          f"DIG_ERR={(dig>>28)&3}  DSCCIF0_UDF={(cif0>>8)&1}  DSCC0_STS=0x{dscc0_int&0xfff:x}  MPC0_OVF={(mpc0>>5)&1}")
+          f"DIG_ERR={(dig>>28)&3}  CIF0/1_UDF={(cif0>>8)&1}/{(cif1>>8)&1}  DSCC0/1=0x{dscc0_int&0xfff:x}/0x{dscc1_int&0xfff:x}  MPC0/1_OVF={(mpc0>>5)&1}/{(mpc1>>5)&1}")
     print(f"  [{label}] DPCD[160]={dpcd_160:02x}  DPCD[202..204]={' '.join(f'{b:02x}' for b in dpcd_202)}  DPCD[280..281](DSC_STATUS)={' '.join(f'{b:02x}' for b in dpcd_280)}")
 
 
@@ -703,8 +741,13 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="Compute & print DSC 1.1 PPS / register plan without writing hardware")
     ap.add_argument("--duration", type=float, default=5.0, help="Seconds to hold DSC mode before auto-reverting (default 5.0)")
     ap.add_argument("--hz", type=int, default=60, help="Target refresh rate (single: 48..85, odm2: 48..120)")
+    ap.add_argument("--dispclk", type=int, default=480, help="Target DISPCLK/DPPCLK MHz (default 480 for low-power ODM2, 660 for high single-pipe)")
+    ap.add_argument("--dcfclk", type=int, default=200, help="Target hard-min DCFCLK MHz (default 200 = DML DPM0)")
+    ap.add_argument("--zstates", type=lambda s: int(s, 0), default=0x0600, help="VBIOSSMC AllowZstatesEntry mask (default 0x0600 = Z9|Z10)")
     ap.add_argument("--sweep", action="store_true", help="Sweep refresh rates via OTG_V_TOTAL during hold")
     ap.add_argument("--persist", action="store_true", help="Do NOT auto-revert at exit (use only after visual verification!)")
+    ap.add_argument("--recalibrate", action="store_true", help="With --persist: trigger debug.phxfb_drr_recalibrate=1 and re-enable DCN PG (DSC2..3)")
+    ap.add_argument("--quiet", action="store_true", help="Minimal output (for boot scripts)")
     args = ap.parse_args()
 
     max_hz = 75 if args.mode == "uncompressed" else (85 if args.mode == "single" else 120)
@@ -731,15 +774,16 @@ def main() -> int:
 
     dscc_regs = build_dscc_pps_regs(dsc_inst_cfg)
 
-    print(f"=== VESA DSC 1.1 8.0 bpp ({args.mode}, target {args.hz} Hz, pipe_pixclk={pipe_pixclk_hz/1e6:.2f} MHz) ===")
-    print(f"  DSC inst: {dsc_inst_cfg['pic_width']}x{dsc_inst_cfg['pic_height']} ({dsc_inst_cfg['num_slices_h']}x{dsc_inst_cfg['num_slices_v']} slices of {dsc_inst_cfg['slice_width']}x{dsc_inst_cfg['slice_height']})")
-    print(f"  chunk_size={pps_full_cfg['slice_chunk_size']}B  init_xmit={pps_full_cfg['initial_xmit_delay']}  "
-          f"init_dec={pps_full_cfg['initial_dec_delay']}  init_scale={pps_full_cfg['initial_scale_value']}")
-    print(f"  scale_inc={pps_full_cfg['scale_increment_interval']}  scale_dec={pps_full_cfg['scale_decrement_interval']}  "
-          f"nfl_bpg={pps_full_cfg['nfl_bpg_offset']}  slice_bpg={pps_full_cfg['slice_bpg_offset']}")
-    print(f"  final_ofs={pps_full_cfg['final_offset']}  rc_bits={pps_full_cfg['rc_buffer_model_size']}  "
-          f"optc_bpp=0x{dsc_inst_cfg['bytes_per_pixel_u3_28']:08x}")
-    print(f"  PPS[0..35] hex: {pps128[:36].hex()}")
+    if not args.quiet:
+        print(f"=== VESA DSC 1.1 8.0 bpp ({args.mode}, target {args.hz} Hz, pipe_pixclk={pipe_pixclk_hz/1e6:.2f} MHz) ===")
+        print(f"  DSC inst: {dsc_inst_cfg['pic_width']}x{dsc_inst_cfg['pic_height']} ({dsc_inst_cfg['num_slices_h']}x{dsc_inst_cfg['num_slices_v']} slices of {dsc_inst_cfg['slice_width']}x{dsc_inst_cfg['slice_height']})")
+        print(f"  chunk_size={pps_full_cfg['slice_chunk_size']}B  init_xmit={pps_full_cfg['initial_xmit_delay']}  "
+              f"init_dec={pps_full_cfg['initial_dec_delay']}  init_scale={pps_full_cfg['initial_scale_value']}")
+        print(f"  scale_inc={pps_full_cfg['scale_increment_interval']}  scale_dec={pps_full_cfg['scale_decrement_interval']}  "
+              f"nfl_bpg={pps_full_cfg['nfl_bpg_offset']}  slice_bpg={pps_full_cfg['slice_bpg_offset']}")
+        print(f"  final_ofs={pps_full_cfg['final_offset']}  rc_bits={pps_full_cfg['rc_buffer_model_size']}  "
+              f"optc_bpp=0x{dsc_inst_cfg['bytes_per_pixel_u3_28']:08x}")
+        print(f"  PPS[0..35] hex: {pps128[:36].hex()}")
 
     if args.dry_run:
         print("DRY-RUN complete (no registers or DPCD touched).")
@@ -771,12 +815,16 @@ def main() -> int:
             else:
                 power_on_dcn_blocks(mm, (REG_DOMAIN2_PG_CONFIG, REG_DOMAIN3_PG_CONFIG, REG_DOMAIN16_PG_CONFIG, REG_DOMAIN17_PG_CONFIG))
 
-        # 2. Disable Z8 stutter & raise DCFCLK/DISPCLK/DPPCLK via VBIOSSMC (ensures DSCCLK = DISPCLK/3 = 228 MHz)
-        mm.vbios_smc(0x15, 0)  # Disallow Z8/Z9/Z10 during high-Hz mode (avoids 268 us exit underflow)
-        mm.vbios_smc(0x07, 600)
-        if not mm.vbios_smc(0x04, 660):
-            raise RuntimeError("VBIOSSMC SetDispclkFreq(660) failed")
-        mm.vbios_smc(0x06, 660)
+        # 2. Configure Z-states & raise DCFCLK/DISPCLK/DPPCLK via VBIOSSMC (480 MHz gives DSCCLK=160 MHz > 141.1 MHz on lower voltage rail)
+        req_clk = args.dispclk
+        min_clk = int(pipe_pixclk_hz // 1_000_000) + 40
+        if req_clk < min_clk:
+            req_clk = min_clk
+        mm.vbios_smc(0x15, args.zstates)
+        mm.vbios_smc(0x07, args.dcfclk)
+        if not mm.vbios_smc(0x04, req_clk):
+            raise RuntimeError(f"VBIOSSMC SetDispclkFreq({req_clk}) failed")
+        mm.vbios_smc(0x06, req_clk)
         mm.wreg(REG_DPPCLK_DTO_CTRL, 0)
         if args.mode != "uncompressed":
             # Linux dccg31_enable_dscclk: DTO DISABLED = ungated full DSCCLK (DISPCLK / 3)
@@ -844,7 +892,18 @@ def main() -> int:
         time.sleep(0.05)
         mm.wreg(REG_ODM0_INPUT_GLOBAL_CTRL, mm.rreg(REG_ODM0_INPUT_GLOBAL_CTRL) | (1 << 12), save=False)
 
-        print(f"ACTIVE: 3200x2000 @ {args.hz} Hz (mode={args.mode})")
+        if args.persist:
+            if args.recalibrate:
+                # Re-gate unused DSC2..3 (PhxFB detects odmActive and leaves Pipe 1 / DSC0..1 powered)
+                subprocess.run(["sysctl", "-w", "debug.phxfb_dcn_pg=1"], check=False, stdout=subprocess.DEVNULL)
+                subprocess.run(["sysctl", "-w", "debug.phxfb_drr_recalibrate=1"], check=False, stdout=subprocess.DEVNULL)
+            if not args.quiet:
+                print(f"PERSIST ACTIVE: 3200x2000 @ {args.hz} Hz (mode={args.mode}, dispclk={req_clk}MHz, dcfclk={args.dcfclk}MHz, zstates=0x{args.zstates:x})")
+                time.sleep(0.25)
+                dump_telemetry(mm, f"PERSIST@{args.hz}Hz")
+            return 0
+
+        print(f"ACTIVE: 3200x2000 @ {args.hz} Hz (mode={args.mode}, dispclk={req_clk}MHz, dcfclk={args.dcfclk}MHz, zstates=0x{args.zstates:x})")
         time.sleep(0.3)
         dump_telemetry(mm, f"{args.mode}@{args.hz}Hz")
 
@@ -863,10 +922,6 @@ def main() -> int:
                 dump_telemetry(mm, f"sweep@{shz}Hz")
         elif rem > 0:
             time.sleep(rem)
-
-        if args.persist:
-            print("PERSIST requested: leaving DSC mode active.")
-            return 0
     finally:
         if not args.persist:
             print("Reverting cleanly to pre-test 48 Hz uncompressed single-pipe state...")
