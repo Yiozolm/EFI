@@ -129,6 +129,9 @@ If macOS freezes, loses input, or fails to boot after power tuning:
     - SoC package power / temp: `18.08 W` (`48.2°C`) → **`8.25 W`** (`42.6°C`; static bisect floor `4.97 W`).
     - Total `TMR (0xdd)` interrupts: `276.4/s` → **`141.9/s`** (**-48.7%**); `IPI (0xde)`: `287.2/s` → **`200.2/s`** (**-30.3%**).
     - `ALL_TASKS` idle wakeups / CPU time: `265.6/s` (`215.6 ms/s`) → **`161.9/s`** (**`106.0 ms/s`**); 5 s CPU idle `92.28%` → **`98.10%`**.
+  - **Battery 60 Hz `PhxDRR` Cap (`bat_drr_max_hz=60` + immediate `drr_apply()` re-arm fix, 50% brightness, no USB flash drive, 2026-12-30):**
+    - Active IDE/WindowServer (`60 Hz` ceiling vs `120 Hz`): `WindowServer` CPU `53.0% → 24.4%` (`-54%`), `Non-SoC` `6.13 W → 3.32–3.87 W`, battery draw `-14.39 W → -10.97 W` (`-11.03 W` avg).
+    - Settled light/idle (`48 Hz` + `GFXOFF=1`, `21:42:59`): **`-7.61 W` instant / `-8.07 W` avg** (`~7.2–7.6 h` projected on `57.8 Wh` / 80.5% health battery; `115 min` remaining at `28%` SoC).
 
 ---
 

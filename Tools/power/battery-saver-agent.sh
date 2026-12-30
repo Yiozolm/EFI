@@ -40,7 +40,7 @@
 #       drr=1           # enable kernel PhxDRR dynamic refresh rate (48..max Hz via OTG_V_TOTAL)
 #       drr_min_hz=48   # idle refresh rate floor (Hz) when DRR is active
 #       ac_drr_max_hz=120  # AC active refresh rate ceiling (clamped to current base Hz)
-#       bat_drr_max_hz=120 # Battery active refresh rate ceiling (drops to drr_min_hz after drr_idle_ms)
+#       bat_drr_max_hz=60  # Battery active refresh rate ceiling (48..60 Hz; set 120 to keep 120 Hz on battery)
 #       drr_idle_ms=120 # ms without frame present before DRR drops to drr_min_hz
 #       gpu_smu=1       # apply SMU 13.0.4 tri-clock caps (GFX/FCLK/SOC) in Save/Dark modes
 #       dark_smu=1      # apply deep-idle SMU clocks while display is asleep
@@ -602,22 +602,30 @@ drr_apply() {
   min_hz=$(conf_get drr_min_hz 48)
   idle_ms=$(conf_get drr_idle_ms 120)
   if [ "$prof" = dark ] || [ "$prof" = save ]; then
-    max_hz=$(conf_get bat_drr_max_hz 120)
+    max_hz=$(conf_get bat_drr_max_hz 60)
   else
     max_hz=$(conf_get ac_drr_max_hz 120)
   fi
+  cur_max=$(sysctl -n debug.phxfb_drr_max_hz 2>/dev/null || true)
+  cur_min=$(sysctl -n debug.phxfb_drr_min_hz 2>/dev/null || true)
+  cur_hz=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || true)
   sysctl -w "debug.phxfb_drr_min_hz=$min_hz" "debug.phxfb_drr_max_hz=$max_hz" "debug.phxfb_drr_idle_ms=$idle_ms" >/dev/null 2>&1 || true
   prev=$(cat "$STATE_DIR/drr.profile" 2>/dev/null || true)
   # Keep debug.phxfb_drr=1 in dark mode too so PhxAMDFB::displayPower(false) holds OTG0 at drr_min_hz (48 Hz)
   # instead of snapping hardware scanout back up to 120 Hz while asleep.
-  if [ "$cur" = 0 ]; then
+  # Re-writing debug.phxfb_drr=1 on profile/ceiling change invokes PhxAMDFB::setDrrEnabled(true),
+  # immediately applying gDrrMaxHz (e.g. 120 -> 60 Hz on battery, 60 -> 120 Hz on AC) without touching eDP AUX.
+  need_rearm=0
+  if [ "$cur" = 0 ] || [ "$prev" != "$prof" ] || [ "$cur_max" != "$max_hz" ] || [ "$cur_min" != "$min_hz" ]; then
+    need_rearm=1
+  elif [ "$prof" != dark ] && [ -n "$cur_hz" ] && [ "$cur_hz" -gt "$max_hz" ] 2>/dev/null; then
+    need_rearm=1
+  fi
+  if [ "$need_rearm" = 1 ]; then
     if sysctl -w debug.phxfb_drr=1 >/dev/null 2>&1; then
       printf '%s\n' "$prof" > "$STATE_DIR/drr.profile"
-      say "drr: enabled (profile=$prof range=${min_hz}..${max_hz}Hz idle=${idle_ms}ms cur=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || echo ?))"
+      say "drr: profile=$prof (range=${min_hz}..${max_hz}Hz idle=${idle_ms}ms cur=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || echo ?))"
     fi
-  elif [ "$prev" != "$prof" ]; then
-    printf '%s\n' "$prof" > "$STATE_DIR/drr.profile"
-    say "drr: profile=$prof (kept enabled; range=${min_hz}..${max_hz}Hz idle=${idle_ms}ms cur=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || echo ?))"
   fi
 }
 

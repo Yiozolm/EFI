@@ -340,7 +340,7 @@ vbl_idle_coalesce=1
 drr=1
 drr_min_hz=48
 ac_drr_max_hz=120
-bat_drr_max_hz=120
+bat_drr_max_hz=60
 drr_idle_ms=120
 gpu_smu=1
 dark_smu=1
@@ -375,7 +375,7 @@ EOF
       "ac_gfxoff_delay_ms=80" "bat_gfxoff_delay_ms=50" \
       "gpu_ip_pg=1" "dcn_lp=1" "dcn_pg=1" \
       "vbl_idle_coalesce=1" "drr=1" "drr_min_hz=48" \
-      "ac_drr_max_hz=120" "bat_drr_max_hz=120" "drr_idle_ms=120" \
+      "ac_drr_max_hz=120" "bat_drr_max_hz=60" "drr_idle_ms=120" \
       "gpu_smu=1" "dark_smu=1" \
       "bat_gfx_mhz=400" "bat_fclk_mhz=400" "bat_soc_mhz=400" \
       "dark_gfx_mhz=400" "dark_fclk_mhz=400" "dark_soc_mhz=400" \
