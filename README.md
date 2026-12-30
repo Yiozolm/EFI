@@ -33,7 +33,7 @@ Originally adapted from `firebat-u6c-hackintosh-efi` (Ryzen 7 H 255 / Radeon 780
 | **Wi-Fi** | Intel AX210 (`8086:2725`, swapped from stock MT7922) | ✅ Working — native `Wi-Fi` (`en0`) via `AirportItlwm-Tahoe` 2.0.0 (`-itlwmhe -itlwmbf`, 802.11ax HE/BF enabled) + `IOSkywalkFamily`/`IO80211FamilyLegacy` + OCLP-CustoMac 3.0.3 *Modern Wi-Fi* root patch; PCIe ASPM L1 enabled. (`itlwm` 2.3.0 + `NullEthernet`/`SSDT-RMNE` archived in `Tools/backup/` as offline fallback.) |
 | **Bluetooth** | Intel AX210 (`8087:0032`, `GP17.XHC0` port 5) | ✅ Working — USB transport via `XHCILagFix` 0.2.0 + `IntelBluetoothFirmware` / `IntelBTPatcher` 2.5.3 + `BlueToolFixup` 2.7.6 (Tahoe hotfix). |
 | **NVMe SSD** | KIOXIA BG5 `KBG50ZNV512G` (`1E0F:000C`) | ✅ Working — `NVMeFix` 1.1.4 + PCIe ASPM L1. |
-| **Touchpad** | ELAN2310 I2C (`I2CA.TPD0`, `AMDI0010`) | ⚠️ Working in **polling mode** — `VoodooI2C` 2.9.1 + `VoodooI2CHID` with `SSDT-XOSI` + `SSDT-TPD0` (`TPD0 _CRS→XCRS`). `VoodooGPIO` stays off because `VoodooGPIOAMD` hangs at boot on Phoenix. |
+| **Touchpad** | ELAN2310 I2C (`I2CA.TPD0`, `AMDI0010` + `AMDI0030` pin 8) | ✅ Working in **native GPIO interrupt mode (0 Hz idle)** — `VoodooGPIO` 1.2.0 (`Tools/voodoogpio-amd/`, Phoenix `AMDI0030` IRQ 7 fix) + `VoodooI2C` 2.9.1 + `VoodooI2CHID` (`SSDT-TPD0` / `_CRS→XCRS` disabled; `-vgpioamdoff -vi2c-force-polling` instant fallback to gated polling). |
 | **Keyboard** | PS/2 `FUJ7401` (`KBC0`) | ✅ Working — `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8. |
 | **USB Ports** | 1× USB-A + 2× USB-C (`GP17.XHC0` / `GP19.XHC3`) + internal `GP17.XHC1` | ✅ Mapped via `USBToolBox` 1.2.0 + `UTBMap` + dual-mode `XHCILagFix` 0.2.0 (Isochronous Ring 0 scavenge by default, `-xhciisoring2` demand-gated Ring 2 fallback). No USB-C video out yet. |
 | **Battery** | `EC0` + `BATT` (`\_SB.PCI0.LPC0`) | ✅ Working — `ECEnabler` 1.0.6 + `SMCBatteryManager` 1.3.9 + `Tools/power/` battery saver daemon. |
@@ -90,7 +90,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 | `SSDT-CPUR.aml` | Fixes AMD Zen 4 CPU definitions (`\_SB.PLTF.C000..C00F` → `PR00..PR15`) |
 | `SSDT-EC.aml` | Fake EC targeted at `\_SB.PCI0.LPC0` (matches Redmi DSDT) |
 | `SSDT-XOSI.aml` + `_OSI → XOSI` | Answers Windows 2001–2015 strings on Darwin only so DSDT exposes `\_SB.GPIO`, `I2CA`, and `TPD0` (passes `_OSI` through to Windows) |
-| `SSDT-TPD0.aml` + `TPD0 _CRS → XCRS` | Returns I2C-only `_CRS` for ELAN2310 touchpad on macOS (enables polling without `GpioInt` panic) |
+| *(disabled)* `SSDT-TPD0.aml` + `TPD0 _CRS → XCRS` | Retained on disk as polling-mode rollback; disabled so firmware `GpioInt(pin 8)` drives native GPIO interrupts via `VoodooGPIO` 1.2.0 |
 | `SSDT-USBX.aml` | USB power properties (5100 mA supply / 3000 mA per-port, Apple `_DSM` UUID guarded) |
 | `SSDT-PCI-PM.aml` | Darwin-only (`_OSI("Darwin")`) disable of unused/orphan PCIe devices (`GP17.MP2C`, `GP19.XHC4`, `GP17.HDAU`, `GP17.ACP`) with Apple `_DSM` UUID check (`GPP7.DEV0` active for `RealtekCardReader`, `GP17.XHC1` active for built-in webcam) |
 | `SSDT-ALS0.aml` | Ambient light sensor stub |
@@ -101,7 +101,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 - **Audio**: `SimpleHDA` 1.0.3 (`MinKernel 25.0.0`, loads right after `Lilu`; restores native `AppleHDA` + embedded `AppleALC` for `1022:15E3` + `14F1:1F86` via `shdaid=21`)
 - **Graphics**: `PhxBringup` build 41 (`MinKernel 25.0.0`), `BrightnessKeys` 1.0.4
 - **Wi-Fi & Bluetooth**: `IOSkywalkFamily` (Ventura, paired with `Kernel/Block` exclude on system `IOSkywalkFamily`), `IO80211FamilyLegacy`, `AirportItlwm` 2.0.0 (`MinKernel 25.0.0`, `MaxKernel 25.99.99`), `IntelBluetoothFirmware` 2.5.3, `IntelBTPatcher` 2.5.3, `BlueToolFixup` 2.7.6 (Tahoe hotfix)
-- **USB & Input**: `XHCILagFix` 0.2.0 (dual-mode isochronous fix, source in `Tools/xhcilagfix/`), `USBToolBox` 1.2.0, `UTBMap` 1.1, `VoodooI2C` 2.9.1 (`VoodooI2CServices`, `VoodooInput` 1.1.7, `VoodooI2CHID` with AMD GPIO pin 8 gate; `VoodooGPIO` disabled), `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8
+- **USB & Input**: `XHCILagFix` 0.2.0 (dual-mode isochronous fix, source in `Tools/xhcilagfix/`), `USBToolBox` 1.2.0, `UTBMap` 1.1, `VoodooI2C` 2.9.1 (`VoodooI2CServices`, `VoodooGPIO` 1.2.0 Phoenix `AMDI0030` IRQ fix in `Tools/voodoogpio-amd/`, `VoodooInput` 1.1.7, `VoodooI2CHID` with gated-polling fallback), `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8
 - **Battery, Storage & Card Reader**: `ECEnabler` 1.0.6 (loaded before `SMCBatteryManager` 1.3.9), `NVMeFix` 1.1.4, `RealtekCardReader` 0.9.8, `RealtekCardReaderFriend` 1.0.5
 
 ### Key Boot & Device Settings (`EFI/OC/config.plist`)

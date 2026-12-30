@@ -14,6 +14,7 @@ Tools/*.dmg
 Tools/*.exe
 Tools/UTBMap.kext/
 Tools/xhcilagfix/build/
+Tools/voodoogpio-amd/build/
 
 # Python
 __pycache__/

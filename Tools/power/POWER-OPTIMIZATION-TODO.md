@@ -140,9 +140,9 @@ If macOS freezes, loses input, or fails to boot after power tuning:
 - [ ] **CPU Core Performance Boost (`CPB`) & SMU PPT/STAPM limits via `AMDRyzenCPUPowerManagement` 3.52.1**
   - *Partial progress*: `amd-cpu-pm cap <min> <max>` (`setCppcPerfLimits`, selector 69) is implemented and wired into `battery-saver-agent.sh` (`cpu_cppc_cap=1`, Save `16..75` / Dark `16..42`).
   - Remaining: evaluate `setCPBState(bool)` and `setPowerLimits` if CPPC MaxPerf capping alone is insufficient.
-- [ ] **Touchpad `VoodooI2CHID` idle polling backoff (or Phoenix `AMDI0030` GPIO IRQ fix)**
-  - Measure `VoodooI2C` interrupt/wakeup share in `powermetrics` once VBL is gated to 0 Hz; port UniXNU `PianoPollBackoff.h` (active 8 ms → idle 40–50 ms → dark paused) if `VoodooI2C` becomes the top CC6 breaker.
-  - *Note (`891f0c5`)*: `battery-saver-agent.sh --status` already checks optional `debug.vi2c_amd_gate` / `debug.vi2c_amd_verified` telemetry, while shipped `VoodooI2CHID.kext` remains stock.
+- [x] **Touchpad `VoodooI2CHID` idle polling backoff (or Phoenix `AMDI0030` GPIO IRQ fix)**
+  - Fixed all 5 `VoodooGPIOAMD` 1.1 bugs in clean `VoodooGPIO` 1.2.0 (`Tools/voodoogpio-amd/`, offline-validated against Tahoe `25G342` `BootKernelExtensions.kc`), restored `org.coolstar.VoodooGPIO = 1.1` in `VoodooI2C/Info.plist`, and disabled `SSDT-TPD0.aml` + `TPD0 _CRS → XCRS`.
+  - Verified live on hardware: `TPD0` runs in native **`Interrupt Mode = "GPIO"`** (`AMDI0030` IRQ 7, pin 8 Level-Low, `6079/6079` dispatched, `0` spurious/empty/storms, **`0.00 Hz` idle wakeups**, polling `IOTimerEventSource` eliminated; `-vgpioamdoff -vi2c-force-polling` kept as instant fallback to gated polling). Battery `power-audit.sh` (`21:12:59`, `up 3 mins` with `XHC1` webcam restored and +45% higher active CPU `181.69 ms/s`): **`Pkg idle` wakeups dropped `109.73 → 95.18/s`** (first run `<100/s`, `-21.11/s` vs `16:41:44`), `Energy Impact` `6.89 → 6.48`, SoC `8.81 → 8.49 W`, battery `-14.65 W`, `0.00/s` idle GPIO/I2C IRQs.
 - [ ] **PCIe D3hot / ASPM L1.2 & `00:08.1/00:00.6` (Senary SN6140 HDA) audit**
   - *Partial progress (`891f0c5`)*: `EFI/OC/config.plist` now sets `pci-aspm-default=2` (L1) on `GPP6`/Intel AX210 WLAN (`8086:2725`) and `GPP8`/KIOXIA BG5 NVMe (`1e0f:000c`) root ports and endpoints.
   - Remaining: check whether disabled external `GPP7.DEV0` (RTS525A) or unbound HDA (`14f1:1f86`) sits in D0 without ASPM, and verify ASPM L1.2 / deeper Package C-state residency.

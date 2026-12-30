@@ -133,9 +133,17 @@
 ## P2 — 功耗、外设与细节打磨
 
 ### 8. 触控板进一步降唤醒（`25 Hz → <10 Hz / 息屏停扫` 或真 GPIO 中断）
-- **实机现状**：定制版 `VoodooI2CHID` 已有 GPIO pin 8 门控（`vi2c-reads = 0/s`）与两级空闲退避（活动 `8 ms` / 125 Hz → 空闲 1.5 s 后 `40 ms` / 25 Hz；注：IOReg 的 `vi2c-skips` 每 200 tick 批量刷新一次，因此短窗口采样会呈 `+200` 阶跃），但静置及息屏态仍以 **`25 次/秒`** 唤醒 CPU 检查 GPIO 寄存器。
+- **根因定位（`VoodooGPIO.kext` 1.1 反汇编确认）**：
+  - 原版 `VoodooGPIOAMD` 1.1 在 Phoenix `AMDI0030` 上启动卡死并非硅片问题，而是 5 个确凿实现缺陷：（1）`start()` 按线性偏移 `0x000..0x2D8` 清 bits `[15:11]`，写坏 `0xFC`（`WAKE_INT_MASTER_REG`，`kerncz_pins` 跳过 63）与固件引脚；（2）`do_amd_gpio_irq_handler()` 把 macOS 0-based `source=0` 误判为伪中断并在首帧清毁引脚；（3）ISR 内对 Level 引脚立即 `orl $0x1000` 解除屏蔽引发 IRQ 7 风暴；（4）`disableInterrupt`/`mask` 错用 `0xFFFFE000` 清毁触发模式/消抖并误关共享 IRQ 7；（5）`enableInterrupt()` 先使能后设触发模式且存在无超时忙等循环。
+  - 另核实仓库原 `VoodooI2C.kext/Contents/Info.plist` 的 `OSBundleLibraries` 缺失 `org.coolstar.VoodooGPIO = 1.1`，补回后 OpenCore 可正常解析 `__ZN10VoodooGPIO9metaClassE`。
 - **待办**：
-  - [ ] 给定制 `VoodooI2CHID` 增加更深的空闲退避与息屏/dark 态停扫（如长静置降至 100 ms / 10 Hz、息屏暂停轮询），或进一步排查 Phoenix `AMDI0030` 硬件 GPIO IRQ 死锁原因以实现 0 Hz 静置唤醒。
+  - [x] 在 `Tools/voodoogpio-amd/` 从零构建修复版 **`VoodooGPIO` 1.2.0**（修复全部 5 个 Bug + 零寄存器写入 `start()` + 中断风暴熔断器 + `-vgpioamdoff` 开关 + 零定时器 `sysctl debug.vgpio_amd_*` 遥测；通过 5/5 硬件状态机单测 + 0 SIMD/MMX + 305/305 链接符号 + 266/266 `IOService` vtable 与精确 `+0x850` 槽位离线校验；原版 1.1 归档至 `Tools/backup/`）。
+  - [x] 在 `config.plist` 启用 `VoodooGPIO.kext` 1.2.0、停用 `SSDT-TPD0.aml` 与 `TPD0 _CRS → XCRS` 补丁放行原厂 `GpioInt(pin 8)`，并保留定制门控 `VoodooI2CHID` 作 `-vgpioamdoff -vi2c-force-polling` 一键回退安全网。
+- **验证结果（2026-12-30 重启实测通过）**：
+  - 一次启动成功：`org.coolstar.VoodooGPIO (1.2.0)`（`busy 0 ms`，`Version = "1.2.0-phoenix-fix"`，`State = "registered"`）正常挂载 `AMDI0030`；`TPD0` 切入 **`Interrupt Mode = "GPIO"`**（`gpioPin = 8`、`gpioIRQ = 8` Level-Low）；`VoodooI2CHIDDevice` 不再创建轮询定时器（`vi2c-skips` 消失）。
+  - 触摸操作流畅，实机累计 **`debug.vgpio_amd_irqs = 3362`、`debug.vgpio_amd_dispatched = 3362`（100% 命中）**、`spurious = 0`、`empty = 0`、`readback_timeouts = 0`、`storm_tripped = 0`；pin 8 仅置位 `BIT(12)`（`0x08152B00 → 0x08153B00`），`WAKE_INT_MASTER_REG` 保持 `0xFF000000` 完好。
+  - **5 s 静置实测**：`irqs = +0` / `dispatched = +0`（全场景 **0.00 Hz** 空闲唤醒，彻底消除 25 Hz 常驻定时器）；持续使用累计 `6079/6079` 命中、`0` 异常。
+  - **拔电功耗基线复测（`~/Documents/power-audit-20261230-211259.log`，开机 3 min、`XHC1` 摄像头同步恢复、负载 `load 6.81` / `ALL_TASKS CPU 181.69 ms/s` 较前次高 +45%）**：**`Pkg idle` 唤醒降至 `95.18/s`**（对比 `19:50:36` 的 `109.73/s` 降 `-14.55/s`，对比 `16:41:44` 的 `116.29/s` 降 `-21.11/s`，首次跌破 `100/s`）、`Energy Impact` `6.89 → 6.48`、SoC `8.81 W → 8.49 W`、整机 `-14.65 W`（与前次 `-14.48 W` 持平，完全抵消 `XHC1` 恢复与高负载）、`powermetrics` 空闲 `GPIO`/`I2C` 硬中断 **`0.00/s`**。
 
 ### 9. PCIe ASPM L1.2 深度验证 & 合盖 S4 休眠（Hibernation）
 - **实机现状**：
