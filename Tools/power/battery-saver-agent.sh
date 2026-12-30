@@ -10,28 +10,30 @@
 #       com.apple.system.powersources.source
 #       com.apple.system.lowpowermode
 #       com.apple.iokit.hid.displayStatus
+#       com.apple.powerd.assertionpolicy
+#       com.apple.system.powermanagement.useractivity
 #   - Enables GC 11.0.1 MGCG + FGCG clock gating (0xec48 via RLC safe mode) whenever nullarc
 #     RLC is active (~15 W / -10 C idle savings with zero performance cost).
 #   - Three power modes:
 #       normal: AC power, LPM off, display awake -> full SMU clocks (2700/1600/1200 MHz), VBL staged
-#       save:   Battery or LPM on, display awake -> SMU tri-clock cap (800/800/400 MHz),
-#               unstaged VBL (debug.phxfb_vbl_staged=0), panel rate drop, taskpolicy -b
-#       dark:   Display asleep (battery or AC)   -> deep-idle SMU clocks (800/400/400 MHz),
-#               unstaged VBL, instant restore on display wake (0 s delay)
+#       save:   Battery or LPM on, display awake -> SMU tri-clock cap (400/400/400 MHz),
+#               unstaged VBL (debug.phxfb_vbl_staged=0), PhxDRR 48..120 Hz, CPPC cap, taskpolicy -b
+#       dark:   Display asleep (battery or AC)   -> deep-idle SMU clocks (400/400/400 MHz),
+#               unstaged VBL, tighter CPPC cap, instant restore on display wake (0 s delay)
 #   - Every start/restart restores any prior run's actions first, so a crash or reboot never
 #     leaves the system throttled or stuck at 60 Hz.
 #   - Kill switch: `sudo touch /private/var/db/redmibook-power/off` (restores all & disarms).
 #   - Per-feature toggles in `/private/var/db/redmibook-power/conf`:
-#       rate=1          # drop built-in panel to battery_hz (default 60) in Save mode
-#       battery_hz=60   # target refresh rate in Save mode
+#       rate=0          # opt-in (1): drop built-in panel to battery_hz via CoreGraphics (redundant when drr=1)
+#       battery_hz=60   # target refresh rate in Save mode (when rate=1)
 #       defer=1         # taskpolicy -b on heavy background daemons listed in defer.list
 #       awdl=0          # opt-in (1): bring awdl0 down in Save mode (if AWDL causes >250 wakeups/s)
 #       lw_audiomxd=1   # stop spinning audiomxd ONLY while nobody is logged in; SIGCONT on login
 #       gpu_cg=1        # enable GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG (build 36) or 0xec48 fallback
 #       gpu_gfxoff=1    # enable kernel-managed GC 11.0.1 GFXOFF (requires PhxBringup build 36+)
 #       ac_gfxoff=1     # keep GFXOFF enabled on AC as well (delay=ac_gfxoff_delay_ms)
-#       ac_gfxoff_delay_ms=50   # AC idle debounce before AllowGfxOff
-#       bat_gfxoff_delay_ms=30  # Battery/Save idle debounce before AllowGfxOff
+#       ac_gfxoff_delay_ms=80   # AC idle debounce before AllowGfxOff
+#       bat_gfxoff_delay_ms=50  # Battery/Save idle debounce before AllowGfxOff
 #       gpu_ip_pg=1     # send AllowZstates (0x25) + MmhubPgEn (0x30) via SMU (VCN/JPEG/ISP are already off by default)
 #       dcn_lp=1        # configure VBIOSSMC DCFCLK=200/DeepSleep=100/Z9|Z10 (ODM2) or Z8|Z9|Z10 (single-pipe)
 #       dcn_pg=1        # power-gate unused DCN 3.1.4 blocks via debug.phxfb_dcn_pg
@@ -69,11 +71,14 @@
 #   redmibook-battery-saver --apply           # force Save mode immediately (A/B testing)
 #   redmibook-battery-saver --restore         # undo all actions immediately
 #   redmibook-battery-saver --event           # evaluate current power state once
+#   redmibook-battery-saver --reload          # restore all and re-evaluate conf immediately (for bisecting)
 set -u
 
 SRC_NOTE="com.apple.system.powersources.source"
 LPM_NOTE="com.apple.system.lowpowermode"
 DISP_NOTE="com.apple.iokit.hid.displayStatus"
+POLICY_NOTE="com.apple.powerd.assertionpolicy"
+USERACT_NOTE="com.apple.system.powermanagement.useractivity"
 STATE_DIR="/private/var/db/redmibook-power"
 CONF="$STATE_DIR/conf"
 DEFER_LIST="$STATE_DIR/defer.list"
@@ -160,13 +165,14 @@ lpm_state() {
 }
 
 display_status() {
-  # On nullarc PhxAMDFB, com.apple.iokit.hid.displayStatus can stay 0 at boot
-  # even while the panel is awake. IODisplayWrangler CurrentPowerState (0=asleep,
-  # 1..4=awake) is always authoritative.
+  # On nullarc PhxAMDFB, com.apple.iokit.hid.displayStatus can stay 0 forever.
+  # IODisplayWrangler CurrentPowerState is authoritative:
+  #   0=off, 1=display sleep (pmset displaysleepnow), 2=standby/doze -> asleep (0)
+  #   3=dimmed, 4=full on -> awake (1)
   ps=$(ioreg -r -c IODisplayWrangler -d 1 2>/dev/null | sed -n 's/.*"CurrentPowerState"=\([0-9][0-9]*\).*/\1/p' | head -n 1)
   case "$ps" in
-    0) echo 0 ;;
-    [1-9]*) echo 1 ;;
+    0|1|2) echo 0 ;;
+    [3-9]*) echo 1 ;;
     *) echo 1 ;;
   esac
 }
@@ -199,7 +205,7 @@ release_lock() {
 
 # ---- 1. Refresh rate (120 Hz <-> 60 Hz) via CoreGraphics in console Aqua session ----
 rate_apply() {
-  [ "$(conf_get rate 1)" = 1 ] || return 0
+  [ "$(conf_get rate 0)" = 1 ] || return 0
   [ -x "$PANEL_RATE" ] || return 0
   uid=$(console_uid)
   [ "$uid" -ge 501 ] || return 0
@@ -800,15 +806,16 @@ applied_any() {
 
 apply_save() {
   acquire_lock || return 0
+  # Lift dark CPPC/EPP throttle first so wake transitions (dark -> save) run at full Save speed
+  cpu_cc6_apply
+  cpu_epp_apply save
+  cpu_cppc_cap_apply save
   gpu_cg_apply
   gpu_ip_pg_apply
   gpu_gfxoff_apply save
   dcn_lp_apply
   drr_apply save
   gpu_smu_apply save
-  cpu_cc6_apply
-  cpu_epp_apply save
-  cpu_cppc_cap_apply save
   vbl_apply
   rate_apply
   defer_apply
@@ -825,9 +832,6 @@ apply_dark() {
   dcn_lp_apply
   drr_apply dark
   gpu_smu_apply dark
-  cpu_cc6_apply
-  cpu_epp_apply dark
-  cpu_cppc_cap_apply dark
   vbl_apply
   src=$(power_source)
   lpm=$(lpm_state)
@@ -835,6 +839,10 @@ apply_dark() {
     defer_apply
     awdl_apply
   fi
+  # Apply tight dark CPPC/EPP throttle last so the shell commands above do not crawl at 1.1 GHz
+  cpu_cc6_apply
+  cpu_epp_apply dark
+  cpu_cppc_cap_apply dark
   set_state dark
   release_lock
 }
@@ -1050,8 +1058,11 @@ chmod 700 "$STATE_DIR" 2>/dev/null || true
 case "${1:-}" in
   '') ;;
   --status)
+    if [ ! -r "$STATE_DIR" ]; then
+      echo "note: $STATE_DIR is not readable (re-run with sudo for live conf/state/log)"
+    fi
     echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
-    echo "conf: rate=$(conf_get rate 1) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1)"
+    echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1)"
     echo "smu_targets: save=$(conf_get bat_gfx_mhz 400)/$(conf_get bat_fclk_mhz 400)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"
     [ -f "$STATE_DIR/saved.gpu_cg" ] && echo "gpu_cg_active=1 (orig=$(cat "$STATE_DIR/saved.gpu_cg") cur=$(phx_read_reg 0xec48 2>/dev/null || echo ?))"
@@ -1098,8 +1109,14 @@ case "${1:-}" in
     evaluate nowait
     exit 0
     ;;
+  --reload)
+    restore_all
+    evaluate nowait
+    say "manual reload: restored and re-evaluated conf"
+    exit 0
+    ;;
   *)
-    echo "usage: redmibook-battery-saver [--status [N] | --apply | --restore | --event]" >&2
+    echo "usage: redmibook-battery-saver [--status [N] | --apply | --restore | --event | --reload]" >&2
     exit 2
     ;;
 esac
@@ -1114,11 +1131,11 @@ fi
 
 ensure_default_defer_list
 start_lw_guard_if_needed
-say "started (pid $$): watching $SRC_NOTE, $LPM_NOTE, and $DISP_NOTE"
+say "started (pid $$): watching $SRC_NOTE, $LPM_NOTE, $DISP_NOTE, $POLICY_NOTE, and $USERACT_NOTE"
 
 notify_dir=$(mktemp -d "${TMPDIR:-/tmp}/redmibook-saver.XXXXXXXX") || exit 1
 mkfifo "$notify_dir/events" || exit 1
-notifyutil -w "$SRC_NOTE" -w "$LPM_NOTE" -w "$DISP_NOTE" </dev/null > "$notify_dir/events" &
+notifyutil -w "$SRC_NOTE" -w "$LPM_NOTE" -w "$DISP_NOTE" -w "$POLICY_NOTE" -w "$USERACT_NOTE" </dev/null > "$notify_dir/events" &
 notify_pid=$!
 exec 3< "$notify_dir/events"
 rm -f "$notify_dir/events" && rmdir "$notify_dir" && notify_dir=""

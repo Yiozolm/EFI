@@ -47,8 +47,17 @@ If macOS freezes, loses input, or fails to boot after power tuning:
   - Added `3<&-` on all background children and `trap - EXIT HUP INT TERM` in background subshells so no child holds the `notifyutil` FIFO FD or runs parent `cleanup()`.
 - [x] **Fix `gpu_ip_pg` default mismatch (`0` vs `1`)**
   - Aligned `gpu_ip_pg_apply()` default to `1` to match header docs, `evaluate()`, `--status`, and `tune-macos-power.sh`.
-- [ ] **Bisect-friendly defaults check after recovery**
-  - Verify individually on real hardware whether **CC6 (`cpu_cc6=1`)**, **FCLK=400 / SOC=400 in dark/save**, or **MGCG+FGCG (`gpu_cg=1`)** triggered earlier freezes before treating all defaults as finalized (note: `PhxBringup` build 37 kernel `debug.phx_cgpg=1` and `debug.phx_gfxoff=1` are now live).
+- [x] **Bisect-friendly defaults check after recovery**
+  - Added reusable isolated single-knob bisect harness (`Tools/power/bisect-power-knobs.sh`) and `--reload` / non-root `--status` warning / aligned `rate=0` defaults in `battery-saver-agent.sh`.
+  - Live-verified individually on battery with `PhxBringup` build 38 (0 freezes, 0 WindowServer crashes, 0 `debug.phx_hang_kills`):
+    - `baseline` (all OFF): `40.04 W` pkg (`58.3°C`), `gfx/fclk=2612/400 MHz` — PASS
+    - `cc6` (`cpu_cc6=1` only): `41.25 W` pkg (masked by un-gated 2.6 GHz GPU), `cc6_on=1` — PASS
+    - `gpu_cg` (kernel `debug.phx_cgpg=1` only): `14.08 W` pkg (**-26.0 W**), `0xec48=0x00060041` — PASS
+    - `gpu_cg_gfxoff` (`cgpg=1` + `gfxoff=1`): `12.11 W` pkg (`+13` clean GFXOFF entries/exits) — PASS
+    - `smu_800` (`800/800/400` only): `10.69 W` pkg, `gfx/fclk=800/400 MHz` — PASS
+    - `smu_400` (`400/400/400` only): `10.00–10.01 W` pkg (`SetSoftMaxGfxClk(400)` OK; Phoenix SMU 13.0.4 hardware GFXCLK DPM0 floor is `800 MHz`, `FCLK=400 MHz`) — PASS
+    - `combined` (Stage B Save: `400/400/400` + CC6 + CGPG + GFXOFF + DRR + DCN PG + unstaged VBL + EPP 240 + CPPC 16..75): **`4.97–5.11 W`** pkg (**-35 W / -87%**, `40.3°C`, `-16.97 W` battery) — PASS
+    - `dark` (real display sleep -> wake): caught & fixed two real bugs in `battery-saver-agent.sh` (`com.apple.iokit.hid.displayStatus` never fires on `PhxAMDFB` -> added `com.apple.powerd.assertionpolicy` + `com.apple.system.powermanagement.useractivity`; `IODisplayWrangler` sleeps at `CurrentPowerState=1` not `0` -> map `0|1|2` to asleep and reorder CPPC cap to avoid throttling transition scripts); verified live `dark` entry (`epp=255`, `cppc_lim=16..42`, `6.75 W` pkg) and clean wake back to `save` (`epp=240`, `cppc_lim=16..75`, `drr=120Hz`, 0 crashes/hangs).
 
 ### 1.2 `Tools/power/amd-cpu-pm.c`
 - [x] **Strict integer parsing (`endptr` validation)**
