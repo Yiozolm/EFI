@@ -33,34 +33,30 @@ If macOS freezes, loses input, or fails to boot after power tuning:
 ## Track 1 — `EFI` Bug Fixes & Hardening (Do First, Before Re-Testing)
 
 ### 1.1 `Tools/power/battery-saver-agent.sh`
-- [ ] **Guard against PCI MMIO `0xffffffff` in `phx_rlc_ready()`, `gpu_cg_apply()`, and `vbios_smc_send()`** (`L353-L361`, `L390-L423`, `L498-L522`)
-  - Problem: `0xffffffff & 1 == 1` passes the RLC-ready check if the GPU BAR is unmapped/reset/D3, causing `saved.gpu_cg` to store `0xffffffff` and `wreg 0xec48 0xfffff8d9` (and `vbios_smc_send` to treat `0xffffffff` as a non-zero response).
-  - Fix: Explicitly reject `0xffffffff` (and `0x00000000` for `0xec48`).
-- [ ] **Write `saved.gpu_cg` and `saved.vbl_staged` ONLY after the write succeeds** (`L411-L421`, `L646-L651`)
-  - Problem: Both state files are written *before* `rlc_write_mgcg` / `sysctl -w`; a transient safe-mode busy failure leaves `saved.gpu_cg` on disk so `evaluate()` never retries and `--status` falsely reports `gpu_cg_active=1`.
-- [ ] **Fix partial-failure recovery in `gpu_smu_apply()`** (`L600-L621`)
-  - Problem: If `0x1b` (GFX) succeeds and `0x1e` (FCLK) or `0x1d` (SOC) fails, `gpu_smu.profile` is never written, so `gpu_smu_restore()` skips restoring AC clocks and leaves GFX capped on AC.
-  - Fix: Track per-call success; if *any* of the 3 SMU caps succeeded, mark `gpu_smu.profile` (e.g. `partial`) so AC restore always runs.
-- [ ] **Fix `rate_apply()` deleting `saved.hz` on transient display-wake errors** (`L194-L216`)
-  - Problem: On `dark -> save` wake, if `panel-rate set` fails transiently while WindowServer is waking, `rm -f "$STATE_DIR/saved.hz"` erases the saved original refresh rate so AC restore never returns to 120 Hz.
-  - Fix: Only remove `saved.hz` on failure if created during the same call.
-- [ ] **Handle AC boot race when `bringup5.sh` finishes after `MIN_UP` (90 s)** (`L835-L867`)
-  - Problem: Staying on AC with no power/display events means `gpu_cg_apply` / `gpu_gfxoff_apply` / `dcn_lp_apply` / `drr_apply` won't retry after a single early miss.
-  - Fix: Bounded one-shot startup retry (e.g. up to 6 × 10 s in a clean subshell with closed extra FDs and reset traps, per UniXNU `cb921a567`) that exits immediately once applied (0 steady-state polling).
-- [ ] **Clean FD inheritance in background subshells (`start_lw_guard_if_needed`)** (`L313-L343`)
-  - Close any inherited notification FDs (`3<&-`) and reset traps so child subshells never hold FIFO/lock handles.
-- [ ] **Fix `gpu_ip_pg` default mismatch (`0` vs `1`)** (`L476` vs `L844`, `L923`)
-  - `gpu_ip_pg_apply()` defaults `gpu_ip_pg` to opt-in `0`, while `evaluate()` (`L844`) and `--status` (`L923`) use `conf_get gpu_ip_pg 1`.
+- [x] **Guard against PCI MMIO `0xffffffff` in `phx_rlc_ready()`, `gpu_cg_apply()`, `rlc_write_mgcg()`, `vbios_smc_send()`, and `dcn_lp_apply()`**
+  - Fixed via `phx_reg_valid()` rejecting empty/non-hex/`0xffffffff` (and rejecting `0x00000000` on `0xec48` apply/restore and enforcing idle check before `vbios_smc_send` writes).
+- [x] **Write `saved.gpu_cg` and `saved.vbl_staged` ONLY after the write succeeds**
+  - Deferred writing `saved.gpu_cg` until after `rlc_write_mgcg` succeeds (or register is already gated) and `saved.vbl_staged` until after `sysctl -w debug.phxfb_vbl_staged=0` succeeds.
+- [x] **Fix partial-failure recovery in `gpu_smu_apply()`**
+  - Tracks per-call success across `0x1b`/`0x1e`/`0x1d`; partial success writes `partial` to `gpu_smu.profile` so retries and AC restore always run, and `gpu_smu_restore()` attempts all 3 AC clocks without short-circuiting.
+- [x] **Fix `rate_apply()` deleting `saved.hz` on transient display-wake errors**
+  - Tracks `created_saved`; only removes `saved.hz` on failure if it was created during the same call.
+- [x] **Handle AC boot race when `bringup5.sh` finishes after `MIN_UP`**
+  - Added `always_on_pending()`, `apply_always_on()`, and bounded one-shot `start_boot_retry_if_needed()` (default 6 × 10 s in a clean subshell with `trap - EXIT HUP INT TERM` and `3<&-`, killed in `cleanup()`) that exits immediately once applied (0 steady-state polling).
+- [x] **Clean FD inheritance in background subshells (`start_lw_guard_if_needed`, `cpu_cppc_cap_apply`, boot retry)**
+  - Added `3<&-` on all background children and `trap - EXIT HUP INT TERM` in background subshells so no child holds the `notifyutil` FIFO FD or runs parent `cleanup()`.
+- [x] **Fix `gpu_ip_pg` default mismatch (`0` vs `1`)**
+  - Aligned `gpu_ip_pg_apply()` default to `1` to match header docs, `evaluate()`, `--status`, and `tune-macos-power.sh`.
 - [ ] **Bisect-friendly defaults check after recovery**
   - Verify individually on real hardware whether **CC6 (`cpu_cc6=1`)**, **FCLK=400 / SOC=400 in dark/save**, or **MGCG+FGCG (`gpu_cg=1`)** triggered earlier freezes before treating all defaults as finalized (note: `PhxBringup` build 37 kernel `debug.phx_cgpg=1` and `debug.phx_gfxoff=1` are now live).
 
 ### 1.2 `Tools/power/amd-cpu-pm.c`
-- [ ] **Strict integer parsing (`endptr` validation)** (`L87-L119`)
-  - Replace `strtoull(argv[2], NULL, 0)` with full `endptr` + empty-string validation so typos never silently parse as `0` (disabling CC6 or setting EPP=0).
+- [x] **Strict integer parsing (`endptr` validation)**
+  - Replaced `strtoull(..., NULL, 0)` across all commands (`c6`, `epp`, `cppc`, `cap`) with `parse_u64_range()` checking empty strings, leading whitespace, `+`/`-` signs, `ERANGE`, trailing characters (`*end != '\0'`), and bounds before opening IOKit; verified with `clang -O2 -Wall -Wextra -Werror` and 18 invalid-arg test cases.
 
 ### 1.3 `EFI/OC/ACPI/SSDT-PCI-PM.dsl` (+ recompile `.aml`)
-- [ ] **Add Apple `_DSM` UUID check in `XPMD`** (`L31-L48`)
-  - Verify `Arg0 == ToUUID("a0b5b7c6-1318-441c-b0c9-fe695eaf949b")` before answering `0x03` / property package, so standard PCIe Firmware `_DSM` UUID queries from `IOPCIFamily` return `Buffer(One){0x00}`.
+- [x] **Add Apple `_DSM` UUID check in `XPMD`**
+  - Updated `XPMD` to take `(Arg0, Arg2)` across all 6 scopes and verify `Arg0 == ToUUID ("a0b5b7c6-1318-441c-b0c9-fe695eaf949b")` before answering `0x03` / property package; recompiled `EFI/OC/ACPI/SSDT-PCI-PM.aml` (611 bytes, 0 errors, 0 warnings) with Intel `iasl` 20260408 and verified via `iasl -d` round-trip disassembly.
 - [ ] **Verify on real hardware that disabling `GP17.XHC1` / `GP19.XHC4` / `GPP7.DEV0` / `GP17.MP2C` / `GP17.HDAU` / `GP17.ACP` did not break wake, USB, EC, or I2C** (bisect if needed by disabling `SSDT-PCI-PM.aml` first during recovery).
 
 ---
@@ -104,7 +100,8 @@ If macOS freezes, loses input, or fails to boot after power tuning:
   - Implemented in `PhxBringup` build 37 (`891f0c5`): `gfxOffDisallow()` / `gfxOffAllow()` refcount gate, `isGcRegRange()` GC MMIO guard, idle debounce (`gfxOffIdleTick()` / `gfxOffIdleWork()`), `setPowerState(0/1)` sleep/wake hooks, and `debug.phx_gfxoff*` sysctls (`en`, `active`, `delay_ms`, `entries`, `exits`).
   - Wired into `battery-saver-agent.sh` (`gpu_gfxoff_apply` with AC 200 ms / Save 100 ms / Dark 50 ms idle debounce).
 - [ ] **CPU Core Performance Boost (`CPB`) & SMU PPT/STAPM limits via `AMDRyzenCPUPowerManagement` 3.52.1**
-  - Kext already exports `setCPBState(bool)`, `setCppcPerfLimits`, and `setPowerLimits` — evaluate adding optional battery-only boost/PPT capping to `amd-cpu-pm.c` if active browsing still spikes package power.
+  - *Partial progress*: `amd-cpu-pm cap <min> <max>` (`setCppcPerfLimits`, selector 69) is implemented and wired into `battery-saver-agent.sh` (`cpu_cppc_cap=1`, Save `16..75` / Dark `16..42`).
+  - Remaining: evaluate `setCPBState(bool)` and `setPowerLimits` if CPPC MaxPerf capping alone is insufficient.
 - [ ] **Touchpad `VoodooI2CHID` idle polling backoff (or Phoenix `AMDI0030` GPIO IRQ fix)**
   - Measure `VoodooI2C` interrupt/wakeup share in `powermetrics` once VBL is gated to 0 Hz; port UniXNU `PianoPollBackoff.h` (active 8 ms → idle 40–50 ms → dark paused) if `VoodooI2C` becomes the top CC6 breaker.
   - *Note (`891f0c5`)*: `battery-saver-agent.sh --status` already checks optional `debug.vi2c_amd_gate` / `debug.vi2c_amd_verified` telemetry, while shipped `VoodooI2CHID.kext` remains stock.
