@@ -28,7 +28,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
     External (_SB_.PCI0.GP17.HDAU, DeviceObj)
     External (_SB_.PCI0.GP17.ACP, DeviceObj)
 
-    Method (XPMD, 1, NotSerialized)
+    Method (XPMD, 2, NotSerialized)
     {
         If ((_OSI ("Darwin") == Zero))
         {
@@ -38,7 +38,15 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
             })
         }
 
-        If ((Arg0 == Zero))
+        If ((Arg0 != ToUUID ("a0b5b7c6-1318-441c-b0c9-fe695eaf949b")))
+        {
+            Return (Buffer (One)
+            {
+                 0x00
+            })
+        }
+
+        If ((Arg1 == Zero))
         {
             Return (Buffer (One)
             {
@@ -90,7 +98,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
 
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 
@@ -108,7 +116,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
 
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 
@@ -116,7 +124,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
     {
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 
@@ -124,7 +132,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
     {
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 
@@ -132,7 +140,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
     {
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 
@@ -140,7 +148,7 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
     {
         Method (_DSM, 4, NotSerialized)
         {
-            Return (\XPMD (Arg2))
+            Return (\XPMD (Arg0, Arg2))
         }
     }
 }
