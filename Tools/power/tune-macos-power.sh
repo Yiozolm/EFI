@@ -75,7 +75,7 @@ iter_uids() {
 }
 
 # ---- 1. Battery pmset tuning ----
-PMSET_KEYS="lowpowermode powernap tcpkeepalive proximitywake ttyskeepawake womp lessbright halfdim displaysleep standby autopoweroff hibernatemode"
+PMSET_KEYS="lowpowermode powernap tcpkeepalive proximitywake ttyskeepawake womp lessbright halfdim displaysleep sleep standby autopoweroff hibernatemode"
 
 apply_pmset() {
   local dry="$1"
@@ -89,6 +89,7 @@ apply_pmset() {
     "lessbright 1"
     "halfdim 1"
     "displaysleep 3"
+    "sleep 0"
     "standby 0"
     "autopoweroff 0"
     "hibernatemode 0"
@@ -321,19 +322,32 @@ install_agent() {
 
   if [[ ! -f "$STATE_DIR/conf" ]]; then
     cat > "$STATE_DIR/conf" <<'EOF'
-# Redmi Book Pro 15 2023 battery-saver-agent configuration
-rate=1
+# Redmi Book Pro 15 2023 battery-saver-agent configuration (Stage B verified)
+rate=0
 battery_hz=60
 defer=1
 awdl=0
 lw_audiomxd=1
 gpu_cg=1
+gpu_gfxoff=1
+ac_gfxoff=1
+ac_gfxoff_delay_ms=80
+bat_gfxoff_delay_ms=50
+gpu_ip_pg=1
+dcn_lp=1
+dcn_pg=1
+vbl_idle_coalesce=1
+drr=1
+drr_min_hz=48
+ac_drr_max_hz=120
+bat_drr_max_hz=120
+drr_idle_ms=120
 gpu_smu=1
 dark_smu=1
-bat_gfx_mhz=800
-bat_fclk_mhz=800
+bat_gfx_mhz=400
+bat_fclk_mhz=400
 bat_soc_mhz=400
-dark_gfx_mhz=800
+dark_gfx_mhz=400
 dark_fclk_mhz=400
 dark_soc_mhz=400
 ac_gfx_mhz=2700
@@ -342,6 +356,10 @@ ac_soc_mhz=1200
 vbl_unstaged=1
 cpu_cc6=1
 cpu_epp=1
+cpu_cppc_cap=1
+bat_cppc_min=16
+bat_cppc_max=75
+dark_cppc_max=42
 bat_epp=240
 dark_epp=255
 ac_epp=0
@@ -351,11 +369,17 @@ EOF
     # Add any newly introduced keys without overwriting existing user preferences
     local kv k
     for kv in \
-      "gpu_cg=1" "gpu_smu=1" "dark_smu=1" \
-      "bat_gfx_mhz=800" "bat_fclk_mhz=800" "bat_soc_mhz=400" \
-      "dark_gfx_mhz=800" "dark_fclk_mhz=400" "dark_soc_mhz=400" \
+      "gpu_cg=1" "gpu_gfxoff=1" "ac_gfxoff=1" \
+      "ac_gfxoff_delay_ms=80" "bat_gfxoff_delay_ms=50" \
+      "gpu_ip_pg=1" "dcn_lp=1" "dcn_pg=1" \
+      "vbl_idle_coalesce=1" "drr=1" "drr_min_hz=48" \
+      "ac_drr_max_hz=120" "bat_drr_max_hz=120" "drr_idle_ms=120" \
+      "gpu_smu=1" "dark_smu=1" \
+      "bat_gfx_mhz=400" "bat_fclk_mhz=400" "bat_soc_mhz=400" \
+      "dark_gfx_mhz=400" "dark_fclk_mhz=400" "dark_soc_mhz=400" \
       "ac_gfx_mhz=2700" "ac_fclk_mhz=1600" "ac_soc_mhz=1200" \
       "vbl_unstaged=1" "cpu_cc6=1" "cpu_epp=1" \
+      "cpu_cppc_cap=1" "bat_cppc_min=16" "bat_cppc_max=75" "dark_cppc_max=42" \
       "bat_epp=240" "dark_epp=255" "ac_epp=0"; do
       k="${kv%%=*}"
       if ! grep -Eq "^[[:space:]]*${k}[[:space:]]*=" "$STATE_DIR/conf" 2>/dev/null; then

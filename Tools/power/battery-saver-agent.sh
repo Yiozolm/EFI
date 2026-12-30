@@ -30,20 +30,20 @@
 #       gpu_cg=1        # enable GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG (build 36) or 0xec48 fallback
 #       gpu_gfxoff=1    # enable kernel-managed GC 11.0.1 GFXOFF (requires PhxBringup build 36+)
 #       ac_gfxoff=1     # keep GFXOFF enabled on AC as well (delay=ac_gfxoff_delay_ms)
-#       ac_gfxoff_delay_ms=200  # AC idle debounce before AllowGfxOff
-#       bat_gfxoff_delay_ms=100 # Battery/Save idle debounce before AllowGfxOff
-#       gpu_ip_pg=0     # opt-in (1): send AllowZstates (0x25) + MmhubPgEn (0x30) via SMU (VCN/JPEG/ISP are already off by default)
-#       dcn_lp=1        # configure VBIOSSMC DCFCLK=400/DeepSleep=100/Z8|Z9|Z10 low-power states
-#       dcn_pg=1        # power-gate unused DCN 3.1.4 HUBP1/DPP1/DSC blocks via debug.phxfb_dcn_pg
+#       ac_gfxoff_delay_ms=50   # AC idle debounce before AllowGfxOff
+#       bat_gfxoff_delay_ms=30  # Battery/Save idle debounce before AllowGfxOff
+#       gpu_ip_pg=1     # send AllowZstates (0x25) + MmhubPgEn (0x30) via SMU (VCN/JPEG/ISP are already off by default)
+#       dcn_lp=1        # configure VBIOSSMC DCFCLK=200/DeepSleep=100/Z9|Z10 (ODM2) or Z8|Z9|Z10 (single-pipe)
+#       dcn_pg=1        # power-gate unused DCN 3.1.4 blocks via debug.phxfb_dcn_pg
 #       drr=1           # enable kernel PhxDRR dynamic refresh rate (48..max Hz via OTG_V_TOTAL)
 #       drr_min_hz=48   # idle refresh rate floor (Hz) when DRR is active
 #       ac_drr_max_hz=120  # AC active refresh rate ceiling (clamped to current base Hz)
 #       bat_drr_max_hz=120 # Battery active refresh rate ceiling (drops to drr_min_hz after drr_idle_ms)
-#       drr_idle_ms=200 # ms without frame present before DRR drops to drr_min_hz
+#       drr_idle_ms=120 # ms without frame present before DRR drops to drr_min_hz
 #       gpu_smu=1       # apply SMU 13.0.4 tri-clock caps (GFX/FCLK/SOC) in Save/Dark modes
 #       dark_smu=1      # apply deep-idle SMU clocks while display is asleep
-#       bat_gfx_mhz=600 # Save-mode GFX soft max MHz
-#       bat_fclk_mhz=600# Save-mode FCLK soft max MHz
+#       bat_gfx_mhz=400 # Save-mode GFX soft max MHz
+#       bat_fclk_mhz=400# Save-mode FCLK soft max MHz
 #       bat_soc_mhz=400 # Save-mode SOCCLK soft max MHz
 #       dark_gfx_mhz=400# Dark-mode GFX soft max MHz
 #       dark_fclk_mhz=400# Dark-mode FCLK soft max MHz
@@ -55,6 +55,10 @@
 #       vbl_idle_coalesce=1 # enable debug.phxfb_vbl_idle_coalesce=1 in all modes
 #       cpu_cc6=1       # enable AMD CC6 deep idle when AMDRyzenCPUPowerManagement is loaded
 #       cpu_epp=1       # set Zen 4 CPPC EPP (Save=240, Dark=255, Normal=0) when loaded
+#       cpu_cppc_cap=1  # hold Zen 4 CPPC MaxPerf cap in Save/Dark (keeps shared VDDCR_VDD at 0.72V!)
+#       bat_cppc_min=16 # Save/Dark CPPC min perf (16 = ~400 MHz)
+#       bat_cppc_max=75 # Save CPPC max perf (75 = ~1.9 GHz across 8C/16T; lifted to 5.125 GHz on AC)
+#       dark_cppc_max=42# Dark CPPC max perf (42 = lowNL ~1.1 GHz)
 #       bat_epp=240     # Save-mode CPPC EPP (0=perf .. 255=power-save)
 #       dark_epp=255    # Dark-mode CPPC EPP
 #       ac_epp=0        # Normal-mode CPPC EPP
@@ -78,13 +82,16 @@ AMD_CPU_PM="/usr/local/libexec/redmibook-amd-cpu-pm"
 PHXCTL="/Users/Shared/gpu/phxctl/phxctl"
 LOCK_DIR="$STATE_DIR/lock"
 
-DEBOUNCE="${REDMIBOOK_SAVER_DEBOUNCE:-30}"
+DEBOUNCE="${REDMIBOOK_SAVER_DEBOUNCE:-15}"
 DARK_DEBOUNCE="${REDMIBOOK_SAVER_DARK_DEBOUNCE:-5}"
-MIN_UP="${REDMIBOOK_SAVER_MIN_UP:-90}"
+MIN_UP="${REDMIBOOK_SAVER_MIN_UP:-45}"
+BOOT_RETRY_MAX="${REDMIBOOK_SAVER_BOOT_RETRIES:-6}"
+BOOT_RETRY_INTERVAL="${REDMIBOOK_SAVER_BOOT_RETRY_SEC:-10}"
 
 notify_pid=""
 notify_dir=""
 lw_pid=""
+retry_pid=""
 
 say() {
   logger -t redmibook-battery-saver "$*" 2>/dev/null || true
@@ -198,6 +205,7 @@ rate_apply() {
   [ "$uid" -ge 501 ] || return 0
 
   target_hz=$(conf_get battery_hz 60)
+  created_saved=0
   if [ ! -f "$STATE_DIR/saved.hz" ]; then
     orig_hz=$(launchctl asuser "$uid" "$PANEL_RATE" current 2>/dev/null || true)
     case "$orig_hz" in
@@ -208,13 +216,14 @@ rate_apply() {
       return 0
     fi
     printf '%s\n' "$orig_hz" > "$STATE_DIR/saved.hz"
+    created_saved=1
   fi
   out=$(launchctl asuser "$uid" "$PANEL_RATE" set "$target_hz" 2>&1)
   rc=$?
   if [ "$rc" -eq 0 ]; then
     say "rate: $out"
   else
-    rm -f "$STATE_DIR/saved.hz"
+    [ "$created_saved" -eq 1 ] && rm -f "$STATE_DIR/saved.hz"
     say "rate: skipped ($out)"
   fi
 }
@@ -315,6 +324,7 @@ start_lw_guard_if_needed() {
   [ "$(console_uid)" -lt 501 ] || return 0
   # Runs only until the first desktop login; exits immediately once a user logs in (zero desktop polling).
   (
+    trap - EXIT HUP INT TERM
     hits=0
     stopped=""
     while [ "$(console_uid)" -lt 501 ]; do
@@ -340,7 +350,7 @@ start_lw_guard_if_needed() {
       sleep 2
     done
     audiomxd_resume
-  ) </dev/null >/dev/null 2>&1 &
+  ) </dev/null >/dev/null 2>&1 3<&- &
   lw_pid=$!
 }
 
@@ -350,13 +360,22 @@ phx_read_reg() {
   "$PHXCTL" regs "$1" 2>/dev/null | awk -F': ' '/0x[0-9a-fA-F]+:/ { print $2; exit }'
 }
 
-phx_rlc_ready() {
-  v=$(phx_read_reg 0xec00) || return 1
-  case "$v" in
-    0x[0-9a-fA-F]*)
-      [ $((v & 1)) -eq 1 ] && return 0
+phx_reg_valid() {
+  # Reject empty, non-hex, and PCI unmapped/reset/D3 sentinel 0xffffffff
+  case "${1:-}" in
+    0x|0X) return 1 ;;
+    0x*[!0-9a-fA-F]*|0X*[!0-9a-fA-F]*) return 1 ;;
+    0x*|0X*)
+      [ "$(($1))" -ne 4294967295 ] 2>/dev/null && return 0
       ;;
   esac
+  return 1
+}
+
+phx_rlc_ready() {
+  v=$(phx_read_reg 0xec00) || return 1
+  phx_reg_valid "$v" || return 1
+  [ $((v & 1)) -eq 1 ] && return 0
   return 1
 }
 
@@ -368,14 +387,11 @@ rlc_write_mgcg() {
   ready=0
   while [ "$i" -lt 20 ]; do
     sm=$(phx_read_reg 0xa980) || break
-    case "$sm" in
-      0x[0-9a-fA-F]*)
-        if [ $((sm & 1)) -eq 0 ]; then
-          ready=1
-          break
-        fi
-        ;;
-    esac
+    phx_reg_valid "$sm" || break
+    if [ $((sm & 1)) -eq 0 ]; then
+      ready=1
+      break
+    fi
     i=$((i + 1))
     sleep 0.01 2>/dev/null || sleep 1
   done
@@ -401,20 +417,17 @@ gpu_cg_apply() {
   fi
   phx_rlc_ready || return 0
   cur=$(phx_read_reg 0xec48) || return 0
-  case "$cur" in
-    0x[0-9a-fA-F]*) ;;
-    *) return 0 ;;
-  esac
+  phx_reg_valid "$cur" || return 0
+  [ "$((cur))" -ne 0 ] || return 0
   # Clear MGCG (0x0026) + SRAM FGCG (0x0100) + Repeater FGCG (0x0200) + PerfClk (0x0400) = 0x0726
   want_num=$((cur & ~0x0726))
   want=$(printf '0x%08x' "$want_num")
-  if [ ! -f "$STATE_DIR/saved.gpu_cg" ]; then
-    printf '%s\n' "$cur" > "$STATE_DIR/saved.gpu_cg"
-  fi
   if [ "$((cur))" -eq "$((want_num))" ]; then
+    [ -f "$STATE_DIR/saved.gpu_cg" ] || printf '%s\n' "$cur" > "$STATE_DIR/saved.gpu_cg"
     return 0
   fi
   if rlc_write_mgcg "$want"; then
+    [ -f "$STATE_DIR/saved.gpu_cg" ] || printf '%s\n' "$cur" > "$STATE_DIR/saved.gpu_cg"
     say "gpu-cg: GC 11.0.1 MGCG+FGCG enabled (0xec48: $cur -> $want)"
   else
     say "gpu-cg: failed to write 0xec48 (safe mode busy)"
@@ -429,10 +442,8 @@ gpu_cg_restore() {
   [ -f "$STATE_DIR/saved.gpu_cg" ] || return 0
   orig=$(cat "$STATE_DIR/saved.gpu_cg" 2>/dev/null || true)
   rm -f "$STATE_DIR/saved.gpu_cg"
-  case "$orig" in
-    0x[0-9a-fA-F]*) ;;
-    *) return 0 ;;
-  esac
+  phx_reg_valid "$orig" || return 0
+  [ "$((orig))" -ne 0 ] || return 0
   phx_rlc_ready || return 0
   if rlc_write_mgcg "$orig"; then
     say "gpu-cg: restored 0xec48 -> $orig"
@@ -452,8 +463,8 @@ gpu_gfxoff_apply() {
   fi
   case "$prof" in
     dark)   delay=50 ;;
-    save)   delay=$(conf_get bat_gfxoff_delay_ms 100) ;;
-    *)      delay=$(conf_get ac_gfxoff_delay_ms 200) ;;
+    save)   delay=$(conf_get bat_gfxoff_delay_ms 50) ;;
+    *)      delay=$(conf_get ac_gfxoff_delay_ms 80) ;;
   esac
   sysctl -w "debug.phx_gfxoff_delay_ms=$delay" >/dev/null 2>&1 || true
   prev=$(cat "$STATE_DIR/gpu_gfxoff.profile" 2>/dev/null || true)
@@ -471,9 +482,9 @@ gpu_gfxoff_restore() {
   sysctl -w debug.phx_gfxoff=0 >/dev/null 2>&1 && say "gpu-gfxoff: disabled (GPU awake)" || true
 }
 
-# ---- 5c. SMU 13.0.4 optional Zstates / MMHUB PG (opt-in gpu_ip_pg=1; NEVER send PowerDownVcn/Jpeg/Isp/Umsch) ----
+# ---- 5c. SMU 13.0.4 Zstates / MMHUB PG (NEVER send PowerDownVcn/Jpeg/Isp/Umsch) ----
 gpu_ip_pg_apply() {
-  [ "$(conf_get gpu_ip_pg 0)" = 1 ] || return 0
+  [ "$(conf_get gpu_ip_pg 1)" = 1 ] || return 0
   [ -f "$STATE_DIR/gpu_ip_pg.on" ] && return 0
   cur=$(sysctl -n debug.phx_gfxoff 2>/dev/null || true)
   case "$cur" in 0|1) ;; *) return 0 ;; esac
@@ -499,18 +510,25 @@ vbios_smc_send() {
   # $1 = msg hex, $2 = arg hex/dec (MP1 VBIOSSMC regs 0x16283/0x16293/0x1629b; non-GC)
   [ -x "$PHXCTL" ] || return 1
   i=0
+  idle=0
   while [ "$i" -lt 20 ]; do
     r=$(phx_read_reg 0x1629b) || return 1
-    [ "$((r))" -ne 0 ] && break
+    phx_reg_valid "$r" || return 1
+    if [ "$((r))" -ne 0 ]; then
+      idle=1
+      break
+    fi
     i=$((i + 1))
     sleep 0.01 2>/dev/null || sleep 1
   done
+  [ "$idle" -eq 1 ] || return 1
   "$PHXCTL" wreg 0x1629b 0 >/dev/null 2>&1 || return 1
   "$PHXCTL" wreg 0x16293 "$2" >/dev/null 2>&1 || return 1
   "$PHXCTL" wreg 0x16283 "$1" >/dev/null 2>&1 || return 1
   i=0
   while [ "$i" -lt 50 ]; do
     r=$(phx_read_reg 0x1629b) || return 1
+    phx_reg_valid "$r" || return 1
     if [ "$((r))" -ne 0 ]; then
       [ "$((r))" -eq 1 ] && return 0
       return 1
@@ -523,11 +541,20 @@ vbios_smc_send() {
 
 dcn_lp_apply() {
   [ "$(conf_get dcn_lp 1)" = 1 ] || return 0
-  if [ ! -f "$STATE_DIR/dcn_lp.on" ]; then
+  # Detect ODM 2:1 (ODM0_DATA_SRC_SEL 0x4f8b bits [1:0] != 0): use Z9|Z10 (0x0600) on ODM 2:1
+  # to avoid Z8's 268 us exit latency underflow at 120 Hz active; single-pipe 48 Hz uses Z8|Z9|Z10 (0x0700).
+  odm_raw=$(phx_read_reg 0x4f8b 2>/dev/null || true)
+  zmask=0x0700; ztag="Z8|Z9|Z10"
+  if phx_reg_valid "$odm_raw" && [ $((odm_raw & 3)) -ne 0 ]; then
+    zmask=0x0600; ztag="Z9|Z10"
+  fi
+  want_tag="DCFCLK=200 DeepSleep=100 $ztag"
+  prev_tag=$(cat "$STATE_DIR/dcn_lp.on" 2>/dev/null || true)
+  if [ "$prev_tag" != "$want_tag" ]; then
     ok=""
-    vbios_smc_send 0x07 400 && ok="${ok:+$ok }DCFCLK=400"
+    vbios_smc_send 0x07 200 && ok="${ok:+$ok }DCFCLK=200"
     vbios_smc_send 0x08 100 && ok="${ok:+$ok }DeepSleep=100"
-    vbios_smc_send 0x15 0x0700 && ok="${ok:+$ok }Z8|Z9|Z10"
+    vbios_smc_send 0x15 "$zmask" && ok="${ok:+$ok }$ztag"
     if [ -n "$ok" ]; then
       printf '%s\n' "$ok" > "$STATE_DIR/dcn_lp.on"
       say "dcn-lp: VBIOSSMC [$ok]"
@@ -570,7 +597,7 @@ drr_apply() {
     return 0
   fi
   min_hz=$(conf_get drr_min_hz 48)
-  idle_ms=$(conf_get drr_idle_ms 200)
+  idle_ms=$(conf_get drr_idle_ms 120)
   if [ "$prof" = save ]; then
     max_hz=$(conf_get bat_drr_max_hz 120)
   else
@@ -609,13 +636,21 @@ gpu_smu_apply() {
     fclk=$(conf_get dark_fclk_mhz 400)
     soc=$(conf_get dark_soc_mhz 400)
   else
-    gfx=$(conf_get bat_gfx_mhz 600)
-    fclk=$(conf_get bat_fclk_mhz 600)
+    gfx=$(conf_get bat_gfx_mhz 400)
+    fclk=$(conf_get bat_fclk_mhz 400)
     soc=$(conf_get bat_soc_mhz 400)
   fi
-  if phx_smu_ok 0x1b "$gfx" && phx_smu_ok 0x1e "$fclk" && phx_smu_ok 0x1d "$soc"; then
+  ok_cnt=0
+  applied=""
+  if phx_smu_ok 0x1b "$gfx"; then ok_cnt=$((ok_cnt + 1)); applied="${applied:+$applied }GFX<=${gfx}"; fi
+  if phx_smu_ok 0x1e "$fclk"; then ok_cnt=$((ok_cnt + 1)); applied="${applied:+$applied }FCLK<=${fclk}"; fi
+  if phx_smu_ok 0x1d "$soc"; then ok_cnt=$((ok_cnt + 1)); applied="${applied:+$applied }SOC<=${soc}"; fi
+  if [ "$ok_cnt" -eq 3 ]; then
     printf '%s\n' "$prof" > "$STATE_DIR/gpu_smu.profile"
-    say "gpu-smu: profile=$prof (GFX<=${gfx} FCLK<=${fclk} SOC<=${soc} MHz)"
+    say "gpu-smu: profile=$prof ($applied MHz)"
+  elif [ "$ok_cnt" -gt 0 ]; then
+    printf 'partial\n' > "$STATE_DIR/gpu_smu.profile"
+    say "gpu-smu: partial profile=$prof ($applied MHz; will retry & restore on AC)"
   else
     say "gpu-smu: failed to apply profile=$prof"
   fi
@@ -628,10 +663,14 @@ gpu_smu_restore() {
   gfx=$(conf_get ac_gfx_mhz 2700)
   fclk=$(conf_get ac_fclk_mhz 1600)
   soc=$(conf_get ac_soc_mhz 1200)
-  if phx_smu_ok 0x1b "$gfx" && phx_smu_ok 0x1e "$fclk" && phx_smu_ok 0x1d "$soc"; then
+  ok_cnt=0
+  phx_smu_ok 0x1b "$gfx" && ok_cnt=$((ok_cnt + 1))
+  phx_smu_ok 0x1e "$fclk" && ok_cnt=$((ok_cnt + 1))
+  phx_smu_ok 0x1d "$soc" && ok_cnt=$((ok_cnt + 1))
+  if [ "$ok_cnt" -eq 3 ]; then
     say "gpu-smu: restored normal clocks (GFX<=${gfx} FCLK<=${fclk} SOC<=${soc} MHz)"
   else
-    say "gpu-smu: warn: failed to restore clocks"
+    say "gpu-smu: warn: restored $ok_cnt/3 clocks (GFX<=${gfx} FCLK<=${fclk} SOC<=${soc} MHz)"
   fi
 }
 
@@ -643,11 +682,9 @@ vbl_apply() {
     0|1) ;;
     *) return 0 ;;
   esac
-  if [ ! -f "$STATE_DIR/saved.vbl_staged" ]; then
-    printf '%s\n' "$cur" > "$STATE_DIR/saved.vbl_staged"
-  fi
   [ "$cur" = 0 ] && return 0
   if sysctl -w debug.phxfb_vbl_staged=0 >/dev/null 2>&1; then
+    [ -f "$STATE_DIR/saved.vbl_staged" ] || printf '%s\n' "$cur" > "$STATE_DIR/saved.vbl_staged"
     say "vbl: debug.phxfb_vbl_staged=0 (was $cur)"
   fi
 }
@@ -709,11 +746,49 @@ cpu_epp_restore() {
   "$AMD_CPU_PM" epp "$epp" >/dev/null 2>&1 && say "cpu-pm: restored CPPC EPP=$epp" || true
 }
 
+cpu_cppc_cap_restore() {
+  [ -f "$STATE_DIR/cpu_cppc_cap.pid" ] || return 0
+  cpid=$(awk '{print $1}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
+  rm -f "$STATE_DIR/cpu_cppc_cap.pid"
+  if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+    kill "$cpid" 2>/dev/null || true
+    say "cpu-pm: lifted CPPC perf cap (stopped pid $cpid -> unbounded boost)"
+  fi
+}
+
+cpu_cppc_cap_apply() {
+  # $1 = profile (save | dark)
+  [ "$(conf_get cpu_cppc_cap 1)" = 1 ] || return 0
+  [ -x "$AMD_CPU_PM" ] || return 0
+  prof="$1"
+  minp=$(conf_get bat_cppc_min 16)
+  if [ "$prof" = dark ]; then
+    maxp=$(conf_get dark_cppc_max 42)
+  else
+    maxp=$(conf_get bat_cppc_max 75)
+  fi
+  if [ -f "$STATE_DIR/cpu_cppc_cap.pid" ]; then
+    old_pid=$(awk '{print $1}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
+    old_prof=$(awk '{print $2}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
+    if [ "$old_prof" = "$prof" ] && [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+      return 0
+    fi
+    cpu_cppc_cap_restore
+  fi
+  "$AMD_CPU_PM" cap "$minp" "$maxp" </dev/null >/dev/null 2>&1 3<&- &
+  cpid=$!
+  sleep 0.1 2>/dev/null || sleep 1
+  if kill -0 "$cpid" 2>/dev/null; then
+    printf '%s %s %s %s\n' "$cpid" "$prof" "$minp" "$maxp" > "$STATE_DIR/cpu_cppc_cap.pid"
+    say "cpu-pm: CPPC perf cap=${minp}..${maxp} active (profile=$prof pid=$cpid)"
+  fi
+}
+
 # ---- State transitions ----
 applied_save_any() {
   [ -f "$STATE_DIR/saved.hz" ] || [ -f "$STATE_DIR/deferred.pids" ] || [ -f "$STATE_DIR/awdl.down" ] \
     || [ -f "$STATE_DIR/gpu_smu.profile" ] || [ -f "$STATE_DIR/saved.vbl_staged" ] \
-    || [ -f "$STATE_DIR/cpu_epp.profile" ]
+    || [ -f "$STATE_DIR/cpu_epp.profile" ] || [ -f "$STATE_DIR/cpu_cppc_cap.pid" ]
 }
 
 applied_any() {
@@ -733,6 +808,7 @@ apply_save() {
   gpu_smu_apply save
   cpu_cc6_apply
   cpu_epp_apply save
+  cpu_cppc_cap_apply save
   vbl_apply
   rate_apply
   defer_apply
@@ -751,6 +827,7 @@ apply_dark() {
   gpu_smu_apply dark
   cpu_cc6_apply
   cpu_epp_apply dark
+  cpu_cppc_cap_apply dark
   vbl_apply
   src=$(power_source)
   lpm=$(lpm_state)
@@ -765,6 +842,7 @@ apply_dark() {
 restore_normal() {
   acquire_lock || return 0
   gpu_smu_restore
+  cpu_cppc_cap_restore
   cpu_epp_restore
   vbl_restore
   rate_restore
@@ -781,6 +859,7 @@ restore_normal() {
 restore_all() {
   acquire_lock || return 0
   gpu_smu_restore
+  cpu_cppc_cap_restore
   cpu_epp_restore
   cpu_cc6_restore
   vbl_restore
@@ -821,6 +900,74 @@ wait_min_up() {
   fi
 }
 
+always_on_pending() {
+  _mode="${1:-$(want_mode)}"
+  [ "$_mode" = off ] && return 1
+  if [ "$(conf_get gpu_cg 1)" = 1 ] && [ ! -f "$STATE_DIR/saved.gpu_cg" ] && [ ! -f "$STATE_DIR/gpu_cg.kernel" ]; then
+    return 0
+  fi
+  if [ "$(conf_get gpu_ip_pg 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_ip_pg.on" ]; then
+    return 0
+  fi
+  if [ "$(conf_get gpu_gfxoff 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_gfxoff.profile" ]; then
+    if [ "$_mode" != normal ] || [ "$(conf_get ac_gfxoff 1)" = 1 ]; then
+      return 0
+    fi
+  fi
+  if [ "$(conf_get dcn_lp 1)" = 1 ] && [ ! -f "$STATE_DIR/dcn_lp.on" ]; then
+    return 0
+  fi
+  if [ "$(conf_get dcn_lp 1)" = 1 ] && [ "$(conf_get dcn_pg 1)" = 1 ] && [ ! -f "$STATE_DIR/dcn_pg.on" ]; then
+    return 0
+  fi
+  if [ "$(conf_get drr 1)" = 1 ] && [ ! -f "$STATE_DIR/drr.profile" ]; then
+    return 0
+  fi
+  if [ "$(conf_get cpu_cc6 1)" = 1 ] && [ ! -f "$STATE_DIR/cpu_cc6.on" ]; then
+    return 0
+  fi
+  return 1
+}
+
+apply_always_on() {
+  # $1 = profile (normal | save | dark)
+  _prof="$1"
+  gpu_cg_apply
+  gpu_ip_pg_apply
+  gpu_gfxoff_apply "$_prof"
+  dcn_lp_apply
+  drr_apply "$_prof"
+  cpu_cc6_apply
+}
+
+start_boot_retry_if_needed() {
+  [ "${BOOT_RETRY_MAX:-0}" -gt 0 ] 2>/dev/null || return 0
+  always_on_pending || return 0
+  # Bounded one-shot startup retry for AC/boot races when bringup5.sh finishes after MIN_UP.
+  # Exits immediately once applied (0 steady-state polling).
+  (
+    trap - EXIT HUP INT TERM
+    _n=0
+    while [ "$_n" -lt "$BOOT_RETRY_MAX" ]; do
+      sleep "$BOOT_RETRY_INTERVAL"
+      [ -e "$STATE_DIR/off" ] && exit 0
+      _m=$(want_mode)
+      always_on_pending "$_m" || exit 0
+      case "$_m" in
+        normal|save|dark)
+          if acquire_lock; then
+            apply_always_on "$_m"
+            release_lock
+          fi
+          ;;
+      esac
+      always_on_pending "$(want_mode)" || exit 0
+      _n=$((_n + 1))
+    done
+  ) </dev/null >/dev/null 2>&1 3<&- &
+  retry_pid=$!
+}
+
 evaluate() {
   # $1 = wait | nowait
   w=$(want_mode)
@@ -837,29 +984,9 @@ evaluate() {
         restore_normal
         say "normal mode (AC, LPM=0, display=1): restored full clocks & normal policy"
       fi
-      if [ "$(conf_get gpu_cg 1)" = 1 ] && [ ! -f "$STATE_DIR/saved.gpu_cg" ] && [ ! -f "$STATE_DIR/gpu_cg.kernel" ]; then
+      if always_on_pending normal; then
         [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { gpu_cg_apply; release_lock; }
-      fi
-      if [ "$(conf_get gpu_ip_pg 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_ip_pg.on" ]; then
-        [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { gpu_ip_pg_apply; release_lock; }
-      fi
-      if [ "$(conf_get gpu_gfxoff 1)" = 1 ] && [ "$(conf_get ac_gfxoff 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_gfxoff.profile" ]; then
-        [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { gpu_gfxoff_apply normal; release_lock; }
-      fi
-      if [ "$(conf_get dcn_lp 1)" = 1 ] && [ ! -f "$STATE_DIR/dcn_lp.on" ]; then
-        [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { dcn_lp_apply; release_lock; }
-      fi
-      if [ "$(conf_get drr 1)" = 1 ] && [ ! -f "$STATE_DIR/drr.profile" ]; then
-        [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { drr_apply normal; release_lock; }
-      fi
-      if [ "$(conf_get cpu_cc6 1)" = 1 ] && [ ! -f "$STATE_DIR/cpu_cc6.on" ]; then
-        [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { cpu_cc6_apply; release_lock; }
+        [ "$(want_mode)" != off ] && acquire_lock && { apply_always_on normal; release_lock; }
       fi
       ;;
     save)
@@ -867,14 +994,16 @@ evaluate() {
         apply_save
         return 0
       fi
+      # Apply always-on zero-downside GPU/DCN/CPU features immediately once boot settles
+      [ "$1" = wait ] && wait_min_up
+      [ "$(want_mode)" = save ] || return 0
+      if acquire_lock; then
+        apply_always_on save
+        release_lock
+      fi
       # Immediate transition when waking from dark -> save; debounce only from normal -> save
       if [ "$1" = wait ] && [ "$prev" != dark ]; then
-        up=$(uptime_s)
-        hold="$DEBOUNCE"
-        if [ "$up" -lt "$MIN_UP" ] && [ $((MIN_UP - up)) -gt "$hold" ]; then
-          hold=$((MIN_UP - up))
-        fi
-        sleep "$hold"
+        sleep "$DEBOUNCE"
         [ "$(want_mode)" = save ] || return 0
       fi
       apply_save
@@ -904,11 +1033,13 @@ evaluate() {
 cleanup() {
   [ -n "$notify_pid" ] && kill "$notify_pid" 2>/dev/null || true
   [ -n "$lw_pid" ] && kill "$lw_pid" 2>/dev/null || true
+  [ -n "$retry_pid" ] && kill "$retry_pid" 2>/dev/null || true
   if [ -n "$notify_dir" ]; then
     rm -f "$notify_dir/events"
     rmdir "$notify_dir" 2>/dev/null || true
   fi
   audiomxd_resume
+  cpu_cppc_cap_restore
   release_lock
   return 0
 }
@@ -920,8 +1051,8 @@ case "${1:-}" in
   '') ;;
   --status)
     echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
-    echo "conf: rate=$(conf_get rate 1) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1)"
-    echo "smu_targets: save=$(conf_get bat_gfx_mhz 600)/$(conf_get bat_fclk_mhz 600)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
+    echo "conf: rate=$(conf_get rate 1) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1)"
+    echo "smu_targets: save=$(conf_get bat_gfx_mhz 400)/$(conf_get bat_fclk_mhz 400)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"
     [ -f "$STATE_DIR/saved.gpu_cg" ] && echo "gpu_cg_active=1 (orig=$(cat "$STATE_DIR/saved.gpu_cg") cur=$(phx_read_reg 0xec48 2>/dev/null || echo ?))"
     if sysctl -n debug.phx_gfxoff >/dev/null 2>&1; then
@@ -941,6 +1072,7 @@ case "${1:-}" in
       _cpu_st=$("$AMD_CPU_PM" status 2>/dev/null || true)
       [ -n "$_cpu_st" ] && echo "amd_cpu_pm: $_cpu_st" || echo "amd_cpu_pm: kext not loaded"
     fi
+    [ -f "$STATE_DIR/cpu_cppc_cap.pid" ] && echo "cpu_cppc_cap: $(cat "$STATE_DIR/cpu_cppc_cap.pid")"
     [ -f "$STATE_DIR/saved.hz" ] && echo "saved_hz=$(cat "$STATE_DIR/saved.hz")"
     [ -f "$STATE_DIR/awdl.down" ] && echo "awdl_down=1"
     if [ -f "$STATE_DIR/deferred.pids" ]; then
@@ -992,6 +1124,7 @@ exec 3< "$notify_dir/events"
 rm -f "$notify_dir/events" && rmdir "$notify_dir" && notify_dir=""
 
 evaluate wait
+start_boot_retry_if_needed
 while read -r _key _rest <&3; do
   evaluate wait
 done
