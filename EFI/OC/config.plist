@@ -86,6 +86,14 @@
 				<key>Path</key>
 				<string>SSDT-CPUR.aml</string>
 			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>OEM-audited Darwin disable: DEV0/MP2C (_STA+_DSM) and XHC1/XHC4/HDAU/ACP (_DSM)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-PCI-PM.aml</string>
+			</dict>
 		</array>
 		<key>Delete</key>
 		<array/>
