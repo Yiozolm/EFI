@@ -1,9 +1,9 @@
 # Power Optimization TODO & Engineering Backlog (Redmi Book Pro 15 2023)
 
-> **Recorded:** 2026-12-30 (backfilled after `891f0c5`)  
+> **Recorded:** 2026-12-30 (updated after Track 1 & Track 2 live verification)  
 > **Repos covered:**
-> - `EFI` (`nullarc-native-mode`, baseline `891f0c5`)
-> - `nullarc` (`redmibook-15bf`, baseline `0bfcd0c` + `PhxBringup` build 37 / `PhxAccel` DRR+DCN-PG builds)
+> - `EFI` (`nullarc-native-mode`, baseline `68a1539` + `PhxBringup` build 38)
+> - `nullarc` (`redmibook-15bf`, baseline `c697c0b`)
 > - Reference architecture: `UniXNU-xiaomipad8pro` (`v1.2.1`, `e85c960a2`)
 >
 > **Golden Rule (One Change At A Time):**  
@@ -57,38 +57,37 @@ If macOS freezes, loses input, or fails to boot after power tuning:
 ### 1.3 `EFI/OC/ACPI/SSDT-PCI-PM.dsl` (+ recompile `.aml`)
 - [x] **Add Apple `_DSM` UUID check in `XPMD`**
   - Updated `XPMD` to take `(Arg0, Arg2)` across all 6 scopes and verify `Arg0 == ToUUID ("a0b5b7c6-1318-441c-b0c9-fe695eaf949b")` before answering `0x03` / property package; recompiled `EFI/OC/ACPI/SSDT-PCI-PM.aml` (611 bytes, 0 errors, 0 warnings) with Intel `iasl` 20260408 and verified via `iasl -d` round-trip disassembly.
-- [ ] **Verify on real hardware that disabling `GP17.XHC1` / `GP19.XHC4` / `GPP7.DEV0` / `GP17.MP2C` / `GP17.HDAU` / `GP17.ACP` did not break wake, USB, EC, or I2C** (bisect if needed by disabling `SSDT-PCI-PM.aml` first during recovery).
+- [x] **Verify on real hardware that disabling `GP17.XHC1` / `GP19.XHC4` / `GPP7.DEV0` / `GP17.MP2C` / `GP17.HDAU` / `GP17.ACP` did not break wake, USB, EC, or I2C**
+  - Verified live after reboot with the UUID-checked `SSDT-PCI-PM.aml` (611 B): `HDAU@0,1`, `XHC1@0,4`, `ACP@0,5`, and `XHC4@0,4` report `#disabled` with normal boot, USB, EC, and touchpad operation.
 
 ---
 
 ## Track 2 — `nullarc` (`redmibook-15bf`) Low-Risk Driver & Boot-Script Optimizations
 
 ### 2.1 `src/phxaccel/accel/phxfb.cpp` — Demand-Driven VBL (0 Hz Static Idle) & Battery 60 Hz Pacing
-- [ ] **Implement real `PhxAMDFB::setInterruptState(void *iref, UInt32 state)`** (`L468`, `L98`, `L240-L264`)
-  - Current bug: `setInterruptState` is still a no-op stub, so `vblFire()` fires unconditionally even when the desktop is completely static and WindowServer disabled VBL — continuously waking cores out of CC6.
-  - *Partial progress (`891f0c5` + `PhxAccel`)*: `debug.phxfb_vbl_idle_coalesce=1` has been added and wired into `battery-saver-agent.sh` to skip staged VBL early wakeups when no frame was presented recently; true 0 Hz VBL gating via `setInterruptState` remains TODO.
-  - Fix:
-    - Track `bool enabled` per `Irq` slot in `fVbl[4]`.
-    - Only invoke callbacks for enabled slots; if no slot is enabled and no `nvaccel_iop_vsync` swap is pending (`nvrm-accel.cpp#L1145-L1150`), stop re-arming `fVblTimer` → **0 VBL wakeups/s at static desktop**.
-    - Immediately re-arm `fVblTimer` inside `setInterruptState(iref, 1)` and add a lightweight kick hook from `NVDisplayPipe::performTransaction()` if `gIopVsync` is active.
-- [ ] **Fix `displayPower()` early return when `!fBacklight`** (`L350`)
-  - Ensure `fBlDark` still transitions and stops `fVblTimer` during display sleep even if `-phxbloff` or PWM failed to attach.
-- [x] **Add battery refresh-rate pacing / dynamic refresh rate (`PhxDRR`)** (`L240-L264`, `L403-L411`)
+- [x] **Implement real `PhxAMDFB::setInterruptState(void *iref, UInt32 state)`** (`nullarc@1404ccb`)
+  - Implemented per-slot atomic `enabled` tracking in `fVbl[4]` with lock-free Dekker stop/kick (`fVblArmed` / `fVblSlowWait`), `phxVblNotifyPresent()` kick from `NVDisplayPipe::performTransaction()`, single-shot DRR idle-drop tick before stopping into 0 Hz static idle, preserved 2 Hz heartbeat during `fBlDark` when a slot remains enabled (avoiding the `b55302b` WindowServer dark-flush deadlock), and runtime kill switch/telemetry sysctls (`debug.phxfb_vbl_ondemand=1`, `phxfb_vbl_en_mask`, `phxfb_vbl_stops`, `phxfb_vbl_kicks`).
+  - Live-verified on hardware: `debug.phxfb_vbl_ondemand=1`, `phxfb_drr_cur_hz` drops `120 -> 48`, and `phxfb_vbl_en_mask` drops `3 -> 2` when idle (Slot 0 `IOFramebuffer` disables VBL on demand, while Slot 1 `IOAccelDisplayPipe` stays enabled at 48 Hz).
+  - *Follow-up (optional)*: add safe idle throttling/gating for Slot 1 (`IOAccelDisplayPipe`) when `slot0 == 0 && !gPhxVsyncPending && gDrrInIdle` to drop static-desktop VBL from 48 Hz down to 0–2 Hz.
+- [x] **Fix `displayPower()` early return when `!fBacklight`** (`nullarc@1404ccb`)
+  - Removed `!fBacklight` from the early return so `fBlDark`, `gPhxBacklightDark`, and VBL timer transitions still execute even when `-phxbloff` is set or PWM fails to attach (while still guarding PWM MMIO reads/writes with `if (fBacklight)`).
+- [x] **Add battery refresh-rate pacing / dynamic refresh rate (`PhxDRR`)** (`nullarc@1404ccb`, `EFI@891f0c5`)
   - Implemented hardware **PhxDRR** in `PhxAccel` (`debug.phxfb_drr`, `drr_min_hz`/`drr_max_hz`/`drr_cur_hz`/`drr_idle_ms`/`drr_transitions`, `phxDrrNotifyPresent()` via `OTG_V_TOTAL`, plus `debug.phxfb_dcn_pg` unused-block power gating) and wired `drr_apply` into `battery-saver-agent.sh` (`891f0c5`).
-  - Added standalone auto-reverting VESA DSC 1.1 48–120 Hz single-pipe / ODM 2:1 test harness (`Tools/power/edp-dsc120-test.py`, `891f0c5`).
+  - Added standalone auto-reverting VESA DSC 1.1 48–120 Hz single-pipe / ODM 2:1 test harness (`Tools/power/edp-dsc120-test.py`, `891f0c5` / `3979fea`).
   - *Note:* Software `debug.phxfb_vbl_div` divider remains optional only if a fixed base rate without DRR headroom still needs sub-base pacing.
 
 ### 2.2 `src/phxbringup/PhxBringup.cpp` — Stop Unnecessary CPU Spin & Idle Watchdog Wakeups
-- [ ] **Make `hangTick()` on-demand (zero idle wakeups)** (`L397-L403`, `L1059-L1068`, `L506-L515`)
-  - Currently still fires every 500 ms forever in `PhxBringup` build 37 even with empty queues or while `isSleeping == true`.
-  - Fix: Arm `hangCall` only from `gpuSubmit()` and `deferClient()`; when `hangCheck()` sees both queues idle and no deferred clients, stop re-arming; cancel on `setPowerState(0)`.
-- [x] **Eliminate 1 ms 100%-CPU busy-spin in `doWaitSeq()`** (`L2428-L2441`)
-  - Implemented in `PhxBringup` build 37 (`891f0c5`): added `sysctl debug.phx_wait_spin_us` (range `0..1000`, default `50` µs) backed by `PhxBringup::waitSleepUs()` instead of unconditionally spinning 1,000 µs.
+- [x] **Make `hangTick()` on-demand (zero idle wakeups)** (`nullarc@f0713da`, build 38)
+  - Armed `hangCall` only from `gpuSubmit()` and `deferClient()` via `armHangLocked()`; `hangTick()` stops re-arming when `hasPendingHangWorkLocked()` sees both queues and `retiringClients` idle; `setPowerState(0)` cancels `hangCall` and `setPowerState(1)` re-arms only if pending work exists.
+  - Live-verified on hardware (`phx-build = 38`): `debug.phx_hang_ticks` stops ticking (`0/s`) as soon as queues drain and `debug.phx_gfxoff_active=1`.
+- [x] **Eliminate 1 ms 100%-CPU busy-spin in `doWaitSeq()`** (`nullarc@f0713da`, build 37+)
+  - Implemented via `sysctl debug.phx_wait_spin_us` (range `0..1000`, default `50` µs) backed by `PhxBringup::waitSleepUs()` instead of unconditionally spinning 1,000 µs.
   - *Optional follow-up:* wire `battery-saver-agent.sh` to lower `debug.phx_wait_spin_us` (e.g. `0`–`20` µs) in Save mode.
 
 ### 2.3 `tools/phxctl/phxboot.sh` & `bringup5.sh`
-- [ ] **Eliminate `watch_hangs()` 15 s eternal `ls | grep` polling loop** (`phxboot.sh#L101-L124`)
-  - Replace with a `launchd` `WatchPaths: ["/Library/Logs/DiagnosticReports"]` trigger or a minimal `kqueue(EVFILT_VNODE)` watcher → **0 wakeups unless a WindowServer crash report actually appears**.
+- [x] **Eliminate `watch_hangs()` 15 s eternal `ls | grep` polling loop** (`nullarc@c697c0b`)
+  - Added zero-polling `kqueue(EVFILT_VNODE)` directory watcher `tools/phxctl/phxwatch.c` (blocks in kernel `kevent()` with 0 timers/wakeups until `/Library/Logs/DiagnosticReports` changes) and updated `watch_hangs()` to use `$G/phxctl/phxwatch` (with graceful `sleep 15` fallback).
+  - Live-verified on hardware: `/Users/Shared/gpu/phxctl/phxwatch /Library/Logs/DiagnosticReports` resident under `phxboot.sh` with 0 periodic polling.
 - [x] **Apply GC 11.0.1 clock/power gating in kernel (`PhxBringup` build 37)**
   - Superseded the `bringup5.sh` `0xec48` workaround with kernel-managed full GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG (`PhxBringup::setCgPgEnabled()`, `debug.phx_cgpg=1`) in `PhxBringup` build 37 (`891f0c5`), automatically preferred by `battery-saver-agent.sh` (with `0xec48` userland fallback kept for older builds).
 
