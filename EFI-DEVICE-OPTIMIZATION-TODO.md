@@ -145,18 +145,57 @@
   - **5 s 静置实测**：`irqs = +0` / `dispatched = +0`（全场景 **0.00 Hz** 空闲唤醒，彻底消除 25 Hz 常驻定时器）；持续使用累计 `6079/6079` 命中、`0` 异常。
   - **拔电功耗基线复测（`~/Documents/power-audit-20261230-211259.log`，开机 3 min、`XHC1` 摄像头同步恢复、负载 `load 6.81` / `ALL_TASKS CPU 181.69 ms/s` 较前次高 +45%）**：**`Pkg idle` 唤醒降至 `95.18/s`**（对比 `19:50:36` 的 `109.73/s` 降 `-14.55/s`，对比 `16:41:44` 的 `116.29/s` 降 `-21.11/s`，首次跌破 `100/s`）、`Energy Impact` `6.89 → 6.48`、SoC `8.81 W → 8.49 W`、整机 `-14.65 W`（与前次 `-14.48 W` 持平，完全抵消 `XHC1` 恢复与高负载）、`powermetrics` 空闲 `GPIO`/`I2C` 硬中断 **`0.00/s`**。
 
-### 9. PCIe ASPM L1.2 深度验证 & 合盖 S4 休眠（Hibernation）
-- **实机现状**：
-  - `GPP6`/AX210 和 `GPP8`/KIOXIA BG5 均已生效 `pci-aspm-default = 2` (L1)，且两端都具备 `L1PMSubstatesCapability`，但尚未验证 L1.2 是否真正激活。
-  - 当前 `pmset` 禁用系统睡眠（`sleep = 0`），`Misc → Boot → HibernateMode = None`，合盖仅息屏。
-- **待办**：
-  - [ ] 验证 `GPP6`/`WLAN`、`GPP8`/`NVMe`（以及处理后的 `GPP7`）的 L1.2 驻留情况与功耗变化。
-  - [ ] 待 `nullarc` 侧完成唤醒/恢复支持后，测试 OpenCore **S4 休眠**（`HibernateMode = Auto` + `hibernatemode = 25`）。
+### 9. PCIe ASPM L1.2 深度验证 & 合盖 S4 休眠（Hibernation）（2026-12-30 调研完毕）
+- **调研结论（实机 `ioreg` / 启动日志 / Tahoe `25G342` `BootKernelExtensions.kc` 与已加载 kext 反汇编核实）**：
+  - **PCIe ASPM L1.2 / CLKREQ / LTR（当前实测全关，已有明确技术路径）**：
+    - `IOPCIBridge::setDeviceL1PMBits()`（`0xffffff80029ee7ba`）仅识别 **`pci-l1pm-control`**（`OSData` ≥8 B，`[Ctl1, Ctl2]`）或 **`pci-l1ss-enable`**（`OSData` 4 B）；若两者均不存在，会在每次 `setDeviceASPMState()` 时向扩展能力 `0x001E` `+0x08/+0x0C` **主动写入 `0x00000000`**（抹掉 BIOS 既有 L1.1/L1.2；单独加 boot-arg `pci-l1ss-override` 无效）。因此当前 `GPP6`/`WLAN` 与 `GPP8`/`NVME` 均仅停在普通 L1，L1.1/L1.2 为 0。
+    - `IOPCIBridge::probeBusGated()` 按 `uint16_t` 读 `pci-aspm-default` 前 2 字节（bits `[1:0]` = ASPM，**bit `8` `0x0100` = `CLKREQ#`/ClockPM**）；当前 `<02000000>`（`0x0002`）把 `WLAN` 与 `NVME` 的 `LinkControl[8]` 显式写成了 `0`，需改为 **`<02010000>`（`0x0102`）**。
+    - `probeBusGated()` 仅在存在 **`pci-max-latency`**（4 B，写入 LTR 扩展能力 `0x0018 + 0x04`）时调用 `enableLTR(dev, true)` 开启两端 `DevCtl2[10]`；`IONVMeController::SetPcieASPMState()` 仅调 `setASPMState(2)`、`NVMeFix 1.1.4` 仅管 APST、`AirportItlwm` 的 `iwx_config_ltr` 也未开启 PCIe `DevCtl2[10]`。
+    - **三条外置 PCIe 链路能力与陷阱**：
+      - `GPP6`（`0:2:2`，`L1PMCap=0x00791E1F`，`CMRT=30µs`，`T_PON=150µs / 0x79`）↔ `WLAN` AX210（`1:0:0`，`0x00481E1F`，`ClockPM=1`，`LTR=1`，`T_PON=18µs / 0x48`）：硬件全支持 L1.1/L1.2（交集 `0x0F`）。**关键陷阱**：反汇编 `calculateL1PMParameters()`（`0xffffff80029f469e`）发现其直接把 `remote` 的 `T_PON` 赋给 `local` 而未取 `max`——若用 4 B `pci-l1ss-enable` 会把 `GPP6` 错写成 `18µs` 导致唤醒异常，故**必须使用 8 B `pci-l1pm-control`** 显式将两端 `Ctl2` 均设为 `0x00000079`（`150µs`）。
+      - `GPP8`（`0:2:4`，`0x00793C1F`，`CMRT=60µs`，`T_PON=150µs`）↔ `NVME` KIOXIA BG5（`3:0:0`，`0x00793C17`，`ClockPM=1`，`LTR=1`，`T_PON=150µs`）：硬件支持 PCI-PM L1.1/1.2 + ASPM L1.2（交集 `0x07`，缺 ASPM L1.1），两端时序一致；但为系统启动盘，风险高于 `WLAN`。
+      - `GPP7`（`0:2:3`，`LinkCap=0x03737014` ASPM=0，`L1PMCap=0x00000012` 仅 PCI-PM L1.1）↔ `DEV0` RTS525A：BIOS 根端口锁死 ASPM 与 L1.2，实时 `pci-aspm-default` 已被交集清零，无需强配 L1.2（继续由 `RealtekCardReader 0.9.8` 自身管 idle/ClockPM/D3 delink，且可顺手清理 `config.plist` 中无效的 `GPP7`/`DEV0` 条目）。
+    - **预期收益**：L1 → L1.2 合理预期省电约 `0.3–1.2 W`（需拔电 `power-audit.sh` 实测验证）。
+  - **合盖 S4 休眠（Hibernation）（当前存在决定性硬阻塞，暂不具备落地条件）**：
+    - **ACPI 基线**：启动日志明文显示 `AppleACPIPlatform: ACPI: sleep states S4 S5`（BIOS `XMCC2209` 无 `_S3`、无 `\_SB.LPS0`），常规 S3（`hibernatemode 0/3`）硬件不可用，仅 S4/S5 挂起到盘在 ACPI 层匹配；`LID`（`PNP0C0D` → `AppleACPILid`）、`AppleClamshellCausesSleep=Yes`、`FileVault=Off`、`AppleEFINVRAM WriteFlash=True` 与 APFS 剩余空间（`175.9 GB`）均已就绪。
+    - **Blocker 1（决定性）— `nullarc` GPU 栈不支持冷断电恢复**：Radeon 780M 依赖开机一次性用户态 `/Users/Shared/gpu/phxboot.sh` → `bringup5.sh` 上载 17 份 PSP/GC/SDMA/MES/IMU/RLC 固件、创建 74 MiB TMR、发 `EnableGfxImu`、配 DSC 120 Hz + ODM 2:1 与 zero-copy。反汇编 `PhxBringup::setPowerState()`（`0x2004`）确认休眠仅停 `hangCall` + 关 `gFenceIrq`/`ihDisableLocked()` + `gfxOffDisallow()`，唤醒仅清 `isSleeping` + `gfxOffAllow()`；`PhxAMDFB::setPowerState()` / `familyDidWakeGated()` 仅切背光与通知 WindowServer。S4 断电后 GPU 复位回裸 GOP 48 Hz，恢复内存后必黑屏/死锁触发 `watch_hangs` 重启。
+    - **Blocker 2 — `AppleACPIPlatform` 无 `_S3` 门控**：`resolveSystemStateSupport()`（`0xffffff800147eb42`）在 `S4 S5` 下将 `fCanSleep (0x16c)` 置 `0`，`queryPlatformCanSleep()` 直接返回 `0xe00002e2`；且 `handleSleepKernelCallback()` 丢弃 `> 3` 状态，仅 `hibernatemode 25`（写盘后直接关机）不撞不存在的 `_S3`（误用 mode `3` 必崩），仍需实测确认能否绕过 `queryPlatformCanSleep()` 门控。
+    - **Blocker 3 — AMD + Tahoe 26 唤醒与 OpenCore/Kext 协同风险**：`_hibernate_machine_entrypoint` 无 Intel 专属 MSR，但 `_acpi_sleep_kernel()` 返回段会调用 `_mca_cpu_init()`、`_mtrr_update_cpu()`、`_pat_init()`（直接重写 `0x277 IA32_PAT`，绕过仅补丁 `_mtrr_update_action` 的 AMD PAT patch）；OpenCore 需配合 `HibernateMode = NVRAM/Auto`、`HibernateSkipsPicker = True`、`DiscardHibernateMap = True` 与适配 Tahoe 的 `HibernationFixup.kext`（1.5.x 目前仅显式适配至 Sequoia 15，Tahoe 兼容性未验证）及按需 `RTCMemoryFixup`。
+    - **其余组件冷恢复就绪度**：`RealtekCardReader 0.9.8`、`AMDRyzenCPUPowerManagement 3.52.1`、`IONVMeController`/`NVMeFix 1.1.4`、`XHCILagFix 0.2.0` 就绪度高；`SimpleHDA 1.0.3`、`AirportItlwm 2.0.0`、`IntelBluetoothFirmware 2.5.3`、`VoodooGPIO 1.2.0`/`VoodooI2C` 需冷复位实测（蓝牙丢失可用 `Tools/bt-reprobe/` 思路兜底）；`Tools/power/battery-saver-agent.sh` 需补唤醒重同步逻辑（清空磁盘 `.on` 状态缓存以重发被 BIOS 复位的 SMU/DCN/CGPG）。
+- **待办（按可行性与风险排序）**：
+  - [ ] **[中 ROI / 独立可测] `GPP6/WLAN`（AX210）分步验证 CLKREQ + LTR + L1.2**：备回退 U 盘 EFI，先将 `PciRoot(0x1)/Pci(0x2,0x2)` 与下属 `Pci(0x0,0x0)` 的 `pci-aspm-default` 改为 `<02010000>` 单测 `CLKREQ#`；稳定后再加 `pci-max-latency = <03100310>` 与 8 B `pci-l1pm-control`（`GPP6`: `<0f1e0041 79000000>`，`WLAN`: `<0f000041 79000000>`），验证 Wi-Fi 吞吐/稳定性与拔电 `power-audit.sh` 功耗收益（顺手清理 `GPP7`/`DEV0` 无效 `pci-aspm-default`）。
+  - [ ] **[中低 ROI / 高风险谨慎] `GPP8/NVME`（KIOXIA BG5）分步验证 CLKREQ + LTR + L1.2**：待 `WLAN` 稳定后，先单测 `<02010000>`（仅 `CLKREQ#`），再加 `pci-max-latency = <03100310>` 与 `pci-l1pm-control`（`GPP8`: `<073c0041 79000000>`，`NVME`: `<07000041 79000000>`），验证磁盘读写延迟、冷暖重启与拔电功耗收益。
+  - [ ] **[可选前置摸底 / 脱离 `nullarc`] Phase A 裸帧缓冲 S4 基座验证**：若想提前确认除 GPU 外本机 S4 能否走通，可临时以 `-phxbringupoff -phxfboff` 退回 UEFI GOP，配 `HibernateMode = NVRAM/Auto` + `DiscardHibernateMap = True` + 核验后的 Tahoe `HibernationFixup` + `pmset -a hibernatemode 25 standby 0 autopoweroff 0`，单独验证无 `_S3` 下 `sleepimage` 写入、断电、OpenCore/`boot.efi` 恢复与非 GPU 外设存活。
+  - [ ] **[阻塞于 `nullarc`] Phase B 完整合盖 S4 休眠联调**：待 `nullarc` 侧实现 780M 冷断电 suspend/resume（固件重载 + VRAM/BO 恢复 + IH/DCN 重建）后联调 `hibernatemode 25`，并给 `Tools/power/battery-saver-agent.sh` 补齐唤醒状态重同步。*（当下务实方案：维持 `HibernateMode = None` + `sleep = 0`，合盖息屏进 `dark` 档 + `VoodooGPIO 1.2.0` 0 Hz 触控板；长时间收纳直接关机。）*
 
-### 10. 蓝牙 Continuity、电池循环次数、传感器与键盘快捷键
-- **待办**：
-  - [ ] **蓝牙 Continuity**：将 `Kernel → Quirks → ExtendBTFeatureFlags` 改为 `True`，测试 Handoff / 通用剪贴板等特性（以及按需精简 AC 模式下的 `womp` / `powernap` / `proximitywake` 减少 `en0 MAGICWAKE` 持有）。
-  - [ ] **电池循环次数 (`CycleCount = 0`)**：核对 DSDT `BATT._BIX` 与小米 EC 偏移，评估是否补齐循环次数和真实 PD 适配器功率（当前固定 `60W`）。
-  - [ ] **假光感 `SSDT-ALS0.aml`**：确认 `PhxAMDFB` 亮度记忆是否依赖它；若不依赖且无需假光感，测试关闭以省去 `AppleSMCLMU`（`87 ms` 启动开销）。
-  - [ ] **CPU 温控与风扇监控**：评估 `AMDRyzenCPUPowerManagement` 的 `CPB` / `PPT/STAPM` 限功耗控温（与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐），并调研 `EC0` 寄存器读取风扇转速的可行性。
-  - [ ] **键盘 Fn 定制键位**：若小米专属 Fn 键（麦克风静音、触控板开关、截屏、性能模式等）未生效，开启 `VoodooPS2Keyboard` 的 `LogScanCodes` 抓码后配置 `Custom PS2/ADB Map`。
+### 10. 蓝牙 Continuity、电池循环次数、传感器与键盘快捷键（2026-12-30 调研完毕）
+- **调研结论（实机 `ioreg` / AppleSMC 103 键 / 原厂 `XMCC2209` DSDT+SSDT / kext 反汇编核实）**：
+  - **电池循环次数 (`CycleCount = 0`) & 适配器功率 (`60W`)**：
+    - `SMCBatteryManager` 读 ACPI 4.0 `BATT._BIX` Index 8 写入 SMC `B0CT`（当前 `0`）；原厂 DSDT `\_SB.BATT._BIX` **硬编码 `BPK1[0x08] = Zero`**，但同块 `EC0.ERAM`（`SystemMemory @ 0xFE0B0300`）已定义 16 位字段 **`BTCC`**（循环次数，与正常读出的 `BTFC`/`BTVT` 同区），且全文仅 1 个 `Method (_BIX)`，**可通过 `_BIX → XBIX` + 轻量 `SSDT-BATT-BIX.aml` 纯 ACPI 修复**。
+    - 适配器 `60W` 与电池温度 `29.31°C` 虽在 `EC0.ERAM` 有真实寄存器（`ADPW` 瓦数、`BATT` 0.1 K 温度），但 `SMCBatteryManager` 的 `ACID::readAccess()` 硬编码 `0x431003c0453cbeba`（`0x3c = 60W`）且温度硬编码默认 `0x0b73`（`2931`），须维护魔改 kext，**ROI 低，暂不改动**。
+  - **假光感 `SSDT-ALS0.aml`**：
+    - 原厂全部 28 张 ACPI 表无任何 `ACPI0008` 物理光感（`SSDT-ALS0.dsl` 沿用自 `efi_firebat_u6c_simplify`）；实时 AppleSMC **`LsNM = 0`** 且无 `ALV0`/`ALRV` 键（`SMCLightSensor.kext` 已移除），`AppleSMCLMU` 空挂占 `89 ms` 启动耗时。
+    - 反汇编 `/Library/Extensions/PhxAccel.kext` 确认 `PhxBacklight` 直接读写 eDP PWM MMIO 并走 `IODisplayParameterHandler` → `AppleBacklightDisplay`，零依赖 `ALS`/`LMU`，**可低风险停用测试**。
+  - **蓝牙 Continuity & AC `pmset`**：
+    - `OpenCore` `ExtendBTFeatureFlags` 目标符号 `IOBluetoothHostController/HCIController::SetControllerFeatureFlags` 在 Tahoe `BootKernelExtensions.kc` 已不存在（USB 蓝牙栈已迁入用户态 `bluetoothd`，仅残留 `IOBluetoothDevice::setDeviceSupportedFeature`），开启收益极低。
+    - 仓库现装 `BlueToolFixup.kext` 2.7.6（`kgp-macPro`）内置 `KGPBLE` Intel AX/BE BLE 扩展广播补丁，**7/7 处特征字节全部精确命中本机 `/usr/sbin/bluetoothd`（`x86_64` slice）**，目前因未加 **`-kgpble`** 而关闭（社区偶有启动卡顿/黑屏个例，需单独留 U 盘验证）。
+    - **架构上限**：`AirportItlwm` 的 AWDL IOCTL 仅为软件存根（`awdl0` 收包恒为 `0`），因此 `-kgpble` 仅有望改善 **BLE + iCloud/LAN 类接力**（Handoff、通用剪贴板、即时热点/AirDrop BLE 发现），**无法支持真 AWDL 功能**（AirDrop 传文件、无线 Sidecar/通用控制/连续互通相机、Apple Watch 自动解锁）。
+    - `Tools/power/tune-macos-power.sh` 仅调了 `pmset -b`，AC 模式仍为 `womp=1` / `powernap=1` / `proximitywake=1` / `tcpkeepalive=1`（导致插电时 `en0` 持 `MAGICWAKE`）。
+  - **CPU 温控功耗墙 & 风扇监控**：
+    - 实机 `/usr/local/libexec/redmibook-amd-cpu-pm status` 报告 `caps = 0x3c02`，反汇编 selector 62 确认支持：**移动 APU STAPM / Slow PPT / Fast PPT 写入**（bit 1，`setPowerLimits` sel 41）、SMU PMTable（bit 10）、CC6（bit 11）、CPPC/EPP/PerfLimits（bit 12+13），另支持 MSR `0xC0010015` bit 25 软关睿频（`setCPBState` sel 12 / `getCPBState` sel 19）；桌面 PBO/cHTC/CO 均不支持。
+    - 实时 SMC `FNum = 0`；`AMDRyzenCPUPowerManagement::findBoardEC()` 仅支持台式机 SuperIO 与华硕水冷主板 EC；原厂 `EC0.ERAM` 虽有 9 路温度 `TSR0..TSR8`（`TSR1` → `TZ01._TMP`，`TSR4` 机身超 `60°C` 触发 `_Q9C` 限 `5W`），但未暴露风扇 RPM 寄存器（`SSDT-9` `APX7` 写死 `0xFFFFFFFF`），需通过 `SSDT-5` `WMID.WMAA`（`MIFS` SMI `0xD0`，对应 Linux `bitland-mifs-wmi`）读取，macOS 无现成驱动，**工程量大/ROI 低，暂缓**。
+  - **键盘 Fn 快捷键与 `Fn+K` 性能档**：
+    - 亮度键走 `_Q04`/`_Q05` → `Notify(GP17.VGA.LCD, 0x87/0x86)` → `BrightnessKeys.kext`（已原生工作）；音量等常规多媒体键走 `KBC0` 标准 PS/2 扫描码。
+    - **16 个小米专属 Fn 键**（`_Q06 / _Q10~_Q13 / _Q17~_Q18 / _Q24~_Q2E`）**不发 PS/2 码**（仅开 `LogScanCodes` 抓不到），而是调 `WMID.QV20(code)` → `Notify(WMID, 0x20)`。其中 `_Q13`（键盘背光 `KBBL`）、`_Q17`（`Fn+Esc` `FNLK`）、`_Q18`（CapsLock `CPLK`）由 EC 自控。
+    - **`Fn+K`（`_Q24`）失效原因**：轮换 `EC0.STNM`（`1 均衡 45W → 3 极速 54W → 2 静谧 15W → 1`）的逻辑在 `WMID._WED(0x20) → EV20 Case 0x16` 中，macOS 无 WMI 监听者调 `_WED(0x20)`，故 `_Q24` 虽随后调 `HPTC(STNM)` 下发 AMD `ALIB(0x0C)` 但档位不变。重命名 `_Q24 → XQ24` 补调 `WMID.EV20()` 即可纯 ACPI 恢复。
+    - 其余小米 Fn 键可借 `VoodooPS2Keyboard` 原生 ACPI 通知机制，在 `_Qxx` SSDT 中向 `\_SB.PCI0.LPC0.KBC0` 发送 `Notify(KBC0, 0x03xx / 0x04xx)` 合成 PS/2 按键并走 `Custom ADB Map`。
+- **待办（按 ROI 排序）**：
+  - [x] **[高 ROI] 电池循环次数修复**：新增 `EFI/OC/ACPI/SSDT-BATT-BIX.{dsl,aml}`（`324 B`，`iasl` 0 错 0 警 + `acpiexec` Darwin/0xFFFF/Windows 三场景仿真通过）并在 `config.plist` 添加唯一 DSDT 改名 `_BIX → XBIX`（`5F 42 49 58 00` → `58 42 49 58 00`，`Count=1`，通过 `ocvalidate` 0 错校验），已原位同步 ESP 重启实测通过：
+    - `ioreg -rw0 -c AppleSmartBattery`：`CycleCount = 72`（`LegacyBatteryInfo`、`BatteryData` 同步为 `72`，`MaxCapacity=3754` / `DesignCapacity=4663`、`Manufacturer=SUNWODA`、`DeviceName=R15B06W` 均无回退）。
+    - `system_profiler SPPowerDataType`：`Cycle Count: 72`、`Condition: Normal`。
+    - AppleSMC 实时键：`B0CT [ui16] = 0048 (72)`；`BATTBIX` SSDT 加载正常。
+  - [ ] **[高 ROI] 停用假光感 `SSDT-ALS0.aml` A/B 测试**：在 `config.plist` 中禁用 `SSDT-ALS0.aml`，验证重启后亮度记忆、亮度调节与休眠唤醒无回退（省去 `AppleSMCLMU` `89 ms` 启动开销）。
+  - [ ] **[中 ROI / 按需] 蓝牙 BLE Continuity 测试 & AC `pmset` 精简**：单步在 `boot-args` 加入 **`-kgpble`**（备回退 U 盘）实测与 iPhone/iPad 的 Handoff / 通用剪贴板；按需关闭 AC 模式下 `pmset -c womp 0 powernap 0`（视 Handoff 测试情况决定 `proximitywake`）。
+  - [ ] **[中 ROI / 按需] 键盘 Fn 键与 `Fn+K` 映射**：按需通过 `_Q24 → XQ24` 恢复 `Fn+K` 硬件三档切换（注意与 `Tools/power/battery-saver-agent.sh` 的 CPPC 策略协同），并为所需小米 Fn 键（截屏、小爱/AI、麦克风静音、触控板开关等）编写 `Notify(KBC0, 0x03xx/0x04xx)` SSDT 桥接。
+  - [ ] **[中 ROI / 归口 `Tools/power/`] CPU `CPB` / `STAPM` 控温扩展**：按需在 `Tools/power/amd-cpu-pm.c` 接入 `setCPBState`（sel 12/19）与移动版 `setPowerLimits`（sel 41），与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐。
+  - [ ] *(暂缓 / 低 ROI)* 真实 PD 适配器瓦数 / 电池温度（需魔改 `SMCBatteryManager`）与风扇 RPM 监控（需自写 `WMID.WMAA` → VirtualSMC 插件）。

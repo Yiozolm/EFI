@@ -70,6 +70,14 @@
 				<key>Path</key>
 				<string>SSDT-PCI-PM.aml</string>
 			</dict>
+			<dict>
+				<key>Comment</key>
+				<string>Expose real battery cycle count (EC0.BTCC) in BATT._BIX[8] under Darwin - requires BATT _BIX to XBIX</string>
+				<key>Enabled</key>
+				<true/>
+				<key>Path</key>
+				<string>SSDT-BATT-BIX.aml</string>
+			</dict>
 		</array>
 		<key>Delete</key>
 		<array/>
@@ -142,6 +150,45 @@
 				<data>
 				RUxBTjIzMTAACF9DSUQNUE5QMEM1MAAIX1VJRAoFFEcF
 				WENSUw==
+				</data>
+				<key>ReplaceMask</key>
+				<data>
+				</data>
+				<key>Skip</key>
+				<integer>0</integer>
+				<key>TableLength</key>
+				<integer>0</integer>
+				<key>TableSignature</key>
+				<data>
+				RFNEVA==
+				</data>
+			</dict>
+			<dict>
+				<key>Base</key>
+				<string></string>
+				<key>BaseSkip</key>
+				<integer>0</integer>
+				<key>Comment</key>
+				<string>BATT _BIX to XBIX (unique Method (_BIX, 0) in DSDT) - requires SSDT-BATT-BIX.aml</string>
+				<key>Count</key>
+				<integer>1</integer>
+				<key>Enabled</key>
+				<true/>
+				<key>Find</key>
+				<data>
+				X0JJWAA=
+				</data>
+				<key>Limit</key>
+				<integer>0</integer>
+				<key>Mask</key>
+				<data>
+				</data>
+				<key>OemTableId</key>
+				<data>
+				</data>
+				<key>Replace</key>
+				<data>
+				WEJJWAA=
 				</data>
 				<key>ReplaceMask</key>
 				<data>
