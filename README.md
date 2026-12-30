@@ -37,7 +37,7 @@ Originally adapted from `firebat-u6c-hackintosh-efi` (Ryzen 7 H 255 / Radeon 780
 | **Keyboard** | PS/2 `FUJ7401` (`KBC0`) | ✅ Working — `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8. |
 | **USB Ports** | 1× USB-A + 2× USB-C (`GP17.XHC0` / `GP19.XHC3`) | ✅ Mapped via `USBToolBox` 1.2.0 + `UTBMap` + `XHCILagFix` 0.1.0. ⚠️ Isochronous USB devices (USB audio, webcams) do not work under `XHCILagFix`; no USB-C video out yet. |
 | **Battery** | `EC0` + `BATT` (`\_SB.PCI0.LPC0`) | ✅ Working — `ECEnabler` 1.0.6 + `SMCBatteryManager` 1.3.9 + `Tools/power/` battery saver daemon. |
-| **Audio (Onboard)** | Senary SN6140 (`14F1:1F86`) | ❌ Not configured — macOS Tahoe removed `AppleHDA`; requires manual `/Library/Extensions/AppleHDA.kext` + `AppleALC` + `PhxHDA` setup. Use Bluetooth audio for now. |
+| **Audio (Onboard)** | Senary SN6140 / CX8070 (`14F1:1F86` @ `1022:15E3`) | ✅ Working (built-in speakers + 3.5mm headphone jack) — `SimpleHDA` 1.0.3 (native `AppleHDA` + embedded `AppleALC`, `shdaid=21`, zero SSV/AuxKC patches). Internal DMIC (`GP17.ACP`) is unsupported on macOS. |
 | **Webcam** | Xiaomi `2B7E:C687` (`GP17.XHC1` port 1) | ❌ Disabled (`SSDT-USB-Reset` / `SSDT-PCI-PM`) to avoid a 60 s boot hang. |
 | **Card Reader** | Realtek RTS525A (`GPP7.DEV0`) | ❌ Disabled on Darwin (`SSDT-PCI-PM`); `RealtekCardReader` stops at Sonoma. |
 | **Fingerprint** | FPC `10A5:9201` (`GP17.XHC0` port 3) | ❌ Unsupported on macOS (excluded from `UTBMap`). |
@@ -98,6 +98,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 ### Enabled Kexts (`EFI/OC/Kexts/`)
 
 - **Core & AMD CPU**: `Lilu` 1.7.3, `VirtualSMC` 1.3.9, `AMFIPass` 1.4.1, `AppleMCEReporterDisabler` 1.2, `ForgedInvariant` 1.5.0, `RestrictEvents` 1.1.7, `AMDRyzenCPUPowerManagement` 3.52.1, `SMCAMDProcessor` 3.52.1
+- **Audio**: `SimpleHDA` 1.0.3 (`MinKernel 25.0.0`, loads right after `Lilu`; restores native `AppleHDA` + embedded `AppleALC` for `1022:15E3` + `14F1:1F86` via `shdaid=21`)
 - **Graphics**: `PhxBringup` build 41 (`MinKernel 25.0.0`), `BrightnessKeys` 1.0.4
 - **Wi-Fi & Bluetooth**: `IOSkywalkFamily` (Ventura, paired with `Kernel/Block` exclude on system `IOSkywalkFamily`), `IO80211FamilyLegacy`, `AirportItlwm` 2.0.0 (`MinKernel 25.0.0`, `MaxKernel 25.99.99`), `IntelBluetoothFirmware` 2.5.3, `IntelBTPatcher` 2.5.3, `BlueToolFixup` 2.7.6 (Tahoe hotfix)
 - **USB & Input**: `XHCILagFix` 0.1.0, `USBToolBox` 1.2.0, `UTBMap` 1.1, `VoodooI2C` 2.9.1 (`VoodooI2CServices`, `VoodooInput` 1.1.7, `VoodooI2CHID` with AMD GPIO pin 8 gate; `VoodooGPIO` disabled), `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8
@@ -105,7 +106,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 
 ### Key Boot & Device Settings (`EFI/OC/config.plist`)
 
-- **`boot-args`**: `ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1 -itlwmhe -itlwmbf` (`revpatch = sbvmm,cpuname` is set cleanly in NVRAM `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102`)
+- **`boot-args`**: `ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1 -itlwmhe -itlwmbf shdaid=21` (`revpatch = sbvmm,cpuname` is set cleanly in NVRAM `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102`)
 - **SIP / Security**: `csr-active-config = 7F080000`, `SecureBootModel = Disabled` (required by `nullarc` and OCLP Modern Wi-Fi root patch).
 - **Display & Boot**: OpenCore 1.0.8 `RELEASE`, `PickerMode = Builtin` (no `Resources/`), `UEFI → Output → Resolution = 3200x2000@32`, `LauncherOption = Full`, `AppleDebug = False`, `Target = 0`.
 - **PCIe ASPM L1**: `pci-aspm-default = 2` injected on `GPP6` / Intel AX210 WLAN (`PciRoot(0x1)/Pci(0x2,0x2)`) and `GPP8` / KIOXIA BG5 NVMe (`PciRoot(0x1)/Pci(0x2,0x4)`).
@@ -197,7 +198,7 @@ See **[Tools/power/README.md](Tools/power/README.md)** for full usage, **[Tools/
 
 ### 4. Onboard Audio & Optional Fix-Ups
 
-- **Audio (Senary SN6140, `14F1:1F86`)**: Not yet enabled. On Tahoe this requires installing `AppleHDA.kext` into `/Library/Extensions`, patching `AppleALC` to target `/Library/Extensions` with a working SN6140 layout, and injecting `PhxHDA.kext` from `nullarc`.
+- **Audio (Senary SN6140 / CX8070, `14F1:1F86`)**: Enabled via [`SimpleHDA`](https://github.com/laobamac/SimpleHDA) 1.0.3 (`Lilu → SimpleHDA`, requires `Kernel → Quirks → DisableLinkeditJettison = true`) with `shdaid=21` in `boot-args`. Because this laptop's OEM DSDT defines no ACPI node (`GP17.AZAL`/`HDEF`) for PCI `4:0:6`, XNU does not merge EFI `DeviceProperties` onto it, so `shdaid=21` is required (also supports `shdaid=15` or `-shdavd` generic backend fallback). The optional `SimpleHDA-HAL-1.0.3.pkg` (`/Library/Audio/Plug-Ins/SimpleHDA/AppleHDAHALPlugIn.bundle`) can be installed for full AppleHDA CoreAudio properties without touching SSV or `AuxKC`. Internal DMIC (`GP17.ACP`) remains unsupported on macOS.
 - **USB-C plug-in stall**: If plugging in a USB-C device stalls macOS for 20–30 s (`\_SB.ALIB(0x0C)`), add `nullarc`'s `SSDT-ALIB` after checking this machine's DSDT.
 - **AC adapter detection**: If `power-audit.sh` reports stuck `ExternalConnected` state on battery, adapt `nullarc`'s `SSDT-ADP1` to this laptop's `\_SB.ACAD` / `LPC0.EC0` paths.
 
@@ -219,6 +220,7 @@ Always keep a known-good backup EFI on a USB stick before updating your internal
 - `-amdoff` — disable `AMDRyzenCPUPowerManagement.kext`
 - `-amdnoidle` — disable AMD CC6 idle loop while keeping telemetry
 - `-xhcilagfixoff` — disable `XHCILagFix.kext`
+- `-shdaoff` — disable `SimpleHDA.kext` (`-shdavd` switches to built-in VoodooHDA fallback)
 - `-v keepsyms=1 debug=0x100` — re-enable verbose boot and panic diagnostics
 
 ---
@@ -244,4 +246,4 @@ Always keep a known-good backup EFI on a USB stick before updating your internal
 - [Acidanthera](https://github.com/acidanthera) for OpenCore, Lilu, VirtualSMC, NVMeFix, BrightnessKeys, RestrictEvents, and BlueToolFixup
 - [luuumi-dev/nullarc](https://github.com/luuumi-dev/nullarc) & [Yiozolm/nullarc](https://github.com/Yiozolm/nullarc/tree/redmibook-15bf) for Radeon 780M Metal 3 bring-up on macOS Tahoe
 - `firebat-u6c-hackintosh-efi` for the initial Phoenix APU OpenCore reference
-- [kgp-macPro](https://github.com/kgp-macPro) (`AirportItlwm-Tahoe`, `OCLP-CustoMac`, Tahoe `BlueToolFixup` hotfix), [lshbluesky](https://github.com/lshbluesky/IntelBluetoothFirmware), [hbyonly1](https://github.com/hbyonly1/XHCILagFix), [DrogaBox](https://github.com/DrogaBox) (`AMDRyzenCPUPowerManagement`), [USBToolBox](https://github.com/USBToolBox), [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C), and `UniXNU-xiaomipad8pro` (power management architecture reference)
+- [kgp-macPro](https://github.com/kgp-macPro) (`AirportItlwm-Tahoe`, `OCLP-CustoMac`, Tahoe `BlueToolFixup` hotfix), [laobamac](https://github.com/laobamac/SimpleHDA) (`SimpleHDA`), [lshbluesky](https://github.com/lshbluesky/IntelBluetoothFirmware), [hbyonly1](https://github.com/hbyonly1/XHCILagFix), [DrogaBox](https://github.com/DrogaBox) (`AMDRyzenCPUPowerManagement`), [USBToolBox](https://github.com/USBToolBox), [VoodooI2C](https://github.com/VoodooI2C/VoodooI2C), and `UniXNU-xiaomipad8pro` (power management architecture reference)
