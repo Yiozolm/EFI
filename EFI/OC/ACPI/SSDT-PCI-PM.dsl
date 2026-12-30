@@ -5,8 +5,11 @@
  * IOACPIPlane so every Scope target exists in DSDT and has ZERO collisions:
  *
  *   1. No OEM _STA and no OEM _DSM -> Darwin-only _STA=0 + _DSM (#disabled):
- *      - \_SB.PCI0.GPP7.DEV0 : Realtek RTS525A SD Card Reader (10ec:525a)
  *      - \_SB.PCI0.GP17.MP2C : AMD Sensor Fusion Hub MP2 (1022:164a)
+ *
+ *      Note: \_SB.PCI0.GPP7.DEV0 (Realtek RTS525A SD Card Reader 10ec:525a) is
+ *      intentionally left active on Darwin so RealtekCardReader.kext v0.9.8 +
+ *      RealtekCardReaderFriend.kext v1.0.5 bind with ACPI PM and idle ASPM/LTR/L1SS.
  *
  *   2. OEM SSDT-21/22 defines _STA, NO OEM _DSM anywhere -> Darwin-only _DSM (#disabled):
  *      - \_SB.PCI0.GP17.XHC1 : Unused 0-port USB controller (1022:15ba; stops AppleUSBXHCIPCI 100% ON)
@@ -21,7 +24,6 @@
  */
 DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
 {
-    External (_SB_.PCI0.GPP7.DEV0, DeviceObj)
     External (_SB_.PCI0.GP17.MP2C, DeviceObj)
     External (_SB_.PCI0.GP17.XHC1, DeviceObj)
     External (_SB_.PCI0.GP19.XHC4, DeviceObj)
@@ -82,24 +84,6 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
                  0xFF, 0xFF, 0x00, 0x00
             }
         })
-    }
-
-    Scope (\_SB.PCI0.GPP7.DEV0)
-    {
-        Method (_STA, 0, NotSerialized)
-        {
-            If (_OSI ("Darwin"))
-            {
-                Return (Zero)
-            }
-
-            Return (0x0F)
-        }
-
-        Method (_DSM, 4, NotSerialized)
-        {
-            Return (\XPMD (Arg0, Arg2))
-        }
     }
 
     Scope (\_SB.PCI0.GP17.MP2C)

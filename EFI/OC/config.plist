@@ -88,7 +88,7 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>OEM-audited Darwin disable: DEV0/MP2C (_STA+_DSM) and XHC1/XHC4/HDAU/ACP (_DSM)</string>
+				<string>OEM-audited Darwin disable: MP2C (_STA+_DSM) and XHC1/XHC4/HDAU/ACP (_DSM); GPP7.DEV0 active for RealtekCardReader</string>
 				<key>Enabled</key>
 				<true/>
 				<key>Path</key>
@@ -355,6 +355,20 @@
 				</data>
 			</dict>
 			<key>PciRoot(0x1)/Pci(0x2,0x2)/Pci(0x0,0x0)</key>
+			<dict>
+				<key>pci-aspm-default</key>
+				<data>
+				AgAAAA==
+				</data>
+			</dict>
+			<key>PciRoot(0x1)/Pci(0x2,0x3)</key>
+			<dict>
+				<key>pci-aspm-default</key>
+				<data>
+				AgAAAA==
+				</data>
+			</dict>
+			<key>PciRoot(0x1)/Pci(0x2,0x3)/Pci(0x0,0x0)</key>
 			<dict>
 				<key>pci-aspm-default</key>
 				<data>
@@ -763,17 +777,35 @@
 			</dict>
 			<dict>
 				<key>Arch</key>
-				<string>Any</string>
+				<string>x86_64</string>
 				<key>BundlePath</key>
 				<string>RealtekCardReader.kext</string>
 				<key>Comment</key>
-				<string></string>
+				<string>RealtekCardReader 0.9.8 (0xFireWolf) - RTS525A PCIe SD card reader + idle ASPM/L1SS PM</string>
 				<key>Enabled</key>
-				<false/>
+				<true/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/RealtekCardReader</string>
 				<key>MaxKernel</key>
-				<string>23.99.99</string>
+				<string></string>
+				<key>MinKernel</key>
+				<string>18.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
+				<string>RealtekCardReaderFriend.kext</string>
+				<key>Comment</key>
+				<string>RealtekCardReaderFriend 1.0.5 (0xFireWolf) - native Card Reader info in System Information (after Lilu)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/RealtekCardReaderFriend</string>
+				<key>MaxKernel</key>
+				<string></string>
 				<key>MinKernel</key>
 				<string>18.0.0</string>
 				<key>PlistPath</key>
