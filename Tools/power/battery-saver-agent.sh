@@ -19,7 +19,7 @@
 #       save:   Battery or LPM on, display awake -> SMU tri-clock cap (400/400/400 MHz),
 #               unstaged VBL (debug.phxfb_vbl_staged=0), PhxDRR 48..120 Hz, CPPC cap, taskpolicy -b
 #       dark:   Display asleep (battery or AC)   -> deep-idle SMU clocks (400/400/400 MHz),
-#               unstaged VBL, tighter CPPC cap, instant restore on display wake (0 s delay)
+#               unstaged VBL, PhxDRR kept at 48 Hz, tighter CPPC cap, instant restore on display wake (0 s delay)
 #   - Every start/restart restores any prior run's actions first, so a crash or reboot never
 #     leaves the system throttled or stuck at 60 Hz.
 #   - Kill switch: `sudo touch /private/var/db/redmibook-power/off` (restores all & disarms).
@@ -55,6 +55,8 @@
 #       ac_soc_mhz=1200 # Normal-mode SOCCLK soft max MHz
 #       vbl_unstaged=1  # set debug.phxfb_vbl_staged=0 in Save/Dark (~-140 TMR IRQs/s)
 #       vbl_idle_coalesce=1 # enable debug.phxfb_vbl_idle_coalesce=1 in all modes
+#       bat_wait_spin_us=10 # Save/Dark debug.phx_wait_spin_us (microsecond busy-spin before C-state sleep)
+#       ac_wait_spin_us=50  # Normal-mode debug.phx_wait_spin_us (restored on AC / --restore)
 #       cpu_cc6=1       # enable AMD CC6 deep idle when AMDRyzenCPUPowerManagement is loaded
 #       cpu_epp=1       # set Zen 4 CPPC EPP (Save=240, Dark=255, Normal=0) when loaded
 #       cpu_cppc_cap=1  # hold Zen 4 CPPC MaxPerf cap in Save/Dark (keeps shared VDDCR_VDD at 0.72V!)
@@ -597,25 +599,25 @@ drr_apply() {
   cur=$(sysctl -n debug.phxfb_drr 2>/dev/null || true)
   case "$cur" in 0|1) ;; *) return 0 ;; esac
   prof="$1"
-  if [ "$prof" = dark ]; then
-    [ "$cur" = 1 ] && sysctl -w debug.phxfb_drr=0 >/dev/null 2>&1 || true
-    printf 'dark\n' > "$STATE_DIR/drr.profile"
-    return 0
-  fi
   min_hz=$(conf_get drr_min_hz 48)
   idle_ms=$(conf_get drr_idle_ms 120)
-  if [ "$prof" = save ]; then
+  if [ "$prof" = dark ] || [ "$prof" = save ]; then
     max_hz=$(conf_get bat_drr_max_hz 120)
   else
     max_hz=$(conf_get ac_drr_max_hz 120)
   fi
   sysctl -w "debug.phxfb_drr_min_hz=$min_hz" "debug.phxfb_drr_max_hz=$max_hz" "debug.phxfb_drr_idle_ms=$idle_ms" >/dev/null 2>&1 || true
   prev=$(cat "$STATE_DIR/drr.profile" 2>/dev/null || true)
-  if [ "$cur" = 0 ] || [ "$prev" != "$prof" ]; then
+  # Keep debug.phxfb_drr=1 in dark mode too so PhxAMDFB::displayPower(false) holds OTG0 at drr_min_hz (48 Hz)
+  # instead of snapping hardware scanout back up to 120 Hz while asleep.
+  if [ "$cur" = 0 ]; then
     if sysctl -w debug.phxfb_drr=1 >/dev/null 2>&1; then
       printf '%s\n' "$prof" > "$STATE_DIR/drr.profile"
       say "drr: enabled (profile=$prof range=${min_hz}..${max_hz}Hz idle=${idle_ms}ms cur=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || echo ?))"
     fi
+  elif [ "$prev" != "$prof" ]; then
+    printf '%s\n' "$prof" > "$STATE_DIR/drr.profile"
+    say "drr: profile=$prof (kept enabled; range=${min_hz}..${max_hz}Hz idle=${idle_ms}ms cur=$(sysctl -n debug.phxfb_drr_cur_hz 2>/dev/null || echo ?))"
   fi
 }
 
@@ -704,6 +706,39 @@ vbl_restore() {
   esac
 }
 
+# ---- 7b. PhxBringup fence wait busy-spin threshold (debug.phx_wait_spin_us) ----
+wait_spin_apply() {
+  # $1 = profile (save | dark | normal)
+  cur=$(sysctl -n debug.phx_wait_spin_us 2>/dev/null || true)
+  case "$cur" in ''|*[!0-9]*) return 0 ;; esac
+  prof="$1"
+  if [ "$prof" = normal ]; then
+    target=$(conf_get ac_wait_spin_us 50)
+  else
+    target=$(conf_get bat_wait_spin_us 10)
+  fi
+  case "$target" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$prof" != normal ] && [ ! -f "$STATE_DIR/saved.wait_spin_us" ]; then
+    printf '%s\n' "$cur" > "$STATE_DIR/saved.wait_spin_us"
+  fi
+  if [ "$cur" != "$target" ]; then
+    if sysctl -w "debug.phx_wait_spin_us=$target" >/dev/null 2>&1; then
+      say "wait-spin: debug.phx_wait_spin_us=$target (profile=$prof was=$cur)"
+    fi
+  fi
+  [ "$prof" = normal ] && rm -f "$STATE_DIR/saved.wait_spin_us"
+}
+
+wait_spin_restore() {
+  [ -f "$STATE_DIR/saved.wait_spin_us" ] || return 0
+  orig=$(cat "$STATE_DIR/saved.wait_spin_us" 2>/dev/null || true)
+  rm -f "$STATE_DIR/saved.wait_spin_us"
+  case "$orig" in
+    ''|*[!0-9]*) ;;
+    *) sysctl -w "debug.phx_wait_spin_us=$orig" >/dev/null 2>&1 && say "wait-spin: restored debug.phx_wait_spin_us=$orig" || true ;;
+  esac
+}
+
 # ---- 8. AMD Zen 4 CPU CC6 deep idle & CPPC EPP (when AMDRyzenCPUPowerManagement is loaded) ----
 cpu_cc6_apply() {
   [ "$(conf_get cpu_cc6 1)" = 1 ] || return 0
@@ -756,7 +791,7 @@ cpu_cppc_cap_restore() {
   [ -f "$STATE_DIR/cpu_cppc_cap.pid" ] || return 0
   cpid=$(awk '{print $1}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
   rm -f "$STATE_DIR/cpu_cppc_cap.pid"
-  if [ -n "$cpid" ] && kill -0 "$cpid" 2>/dev/null; then
+  if [ -n "$cpid" ] && pgrep -x redmibook-amd-cpu-pm 2>/dev/null | grep -qx "$cpid"; then
     kill "$cpid" 2>/dev/null || true
     say "cpu-pm: lifted CPPC perf cap (stopped pid $cpid -> unbounded boost)"
   fi
@@ -776,7 +811,7 @@ cpu_cppc_cap_apply() {
   if [ -f "$STATE_DIR/cpu_cppc_cap.pid" ]; then
     old_pid=$(awk '{print $1}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
     old_prof=$(awk '{print $2}' "$STATE_DIR/cpu_cppc_cap.pid" 2>/dev/null || true)
-    if [ "$old_prof" = "$prof" ] && [ -n "$old_pid" ] && kill -0 "$old_pid" 2>/dev/null; then
+    if [ "$old_prof" = "$prof" ] && [ -n "$old_pid" ] && pgrep -x redmibook-amd-cpu-pm 2>/dev/null | grep -qx "$old_pid"; then
       return 0
     fi
     cpu_cppc_cap_restore
@@ -794,6 +829,7 @@ cpu_cppc_cap_apply() {
 applied_save_any() {
   [ -f "$STATE_DIR/saved.hz" ] || [ -f "$STATE_DIR/deferred.pids" ] || [ -f "$STATE_DIR/awdl.down" ] \
     || [ -f "$STATE_DIR/gpu_smu.profile" ] || [ -f "$STATE_DIR/saved.vbl_staged" ] \
+    || [ -f "$STATE_DIR/saved.wait_spin_us" ] \
     || [ -f "$STATE_DIR/cpu_epp.profile" ] || [ -f "$STATE_DIR/cpu_cppc_cap.pid" ]
 }
 
@@ -817,6 +853,7 @@ apply_save() {
   drr_apply save
   gpu_smu_apply save
   vbl_apply
+  wait_spin_apply save
   rate_apply
   defer_apply
   awdl_apply
@@ -833,6 +870,7 @@ apply_dark() {
   drr_apply dark
   gpu_smu_apply dark
   vbl_apply
+  wait_spin_apply dark
   src=$(power_source)
   lpm=$(lpm_state)
   if [ "$src" = battery ] || [ "$lpm" = 1 ]; then
@@ -853,6 +891,7 @@ restore_normal() {
   cpu_cppc_cap_restore
   cpu_epp_restore
   vbl_restore
+  wait_spin_apply normal
   rate_restore
   defer_restore
   awdl_restore
@@ -871,6 +910,7 @@ restore_all() {
   cpu_epp_restore
   cpu_cc6_restore
   vbl_restore
+  wait_spin_restore
   drr_restore
   dcn_pg_restore
   rate_restore
@@ -1067,12 +1107,12 @@ case "${1:-}" in
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"
     [ -f "$STATE_DIR/saved.gpu_cg" ] && echo "gpu_cg_active=1 (orig=$(cat "$STATE_DIR/saved.gpu_cg") cur=$(phx_read_reg 0xec48 2>/dev/null || echo ?))"
     if sysctl -n debug.phx_gfxoff >/dev/null 2>&1; then
-      echo "gfxoff: en=$(sysctl -n debug.phx_gfxoff) active=$(sysctl -n debug.phx_gfxoff_active) delay=$(sysctl -n debug.phx_gfxoff_delay_ms)ms entries=$(sysctl -n debug.phx_gfxoff_entries) exits=$(sysctl -n debug.phx_gfxoff_exits)"
+      echo "gfxoff: en=$(sysctl -n debug.phx_gfxoff) active=$(sysctl -n debug.phx_gfxoff_active) delay=$(sysctl -n debug.phx_gfxoff_delay_ms)ms entries=$(sysctl -n debug.phx_gfxoff_entries) exits=$(sysctl -n debug.phx_gfxoff_exits) wait_spin_us=$(sysctl -n debug.phx_wait_spin_us 2>/dev/null || echo ?)"
     fi
     [ -f "$STATE_DIR/gpu_ip_pg.on" ] && echo "gpu_ip_pg=[$(cat "$STATE_DIR/gpu_ip_pg.on")]"
     [ -f "$STATE_DIR/dcn_lp.on" ] && echo "dcn_lp=[$(cat "$STATE_DIR/dcn_lp.on")]"
     if sysctl -n debug.phxfb_drr >/dev/null 2>&1; then
-      echo "drr: en=$(sysctl -n debug.phxfb_drr) cur=$(sysctl -n debug.phxfb_drr_cur_hz)Hz range=$(sysctl -n debug.phxfb_drr_min_hz)..$(sysctl -n debug.phxfb_drr_max_hz)Hz transitions=$(sysctl -n debug.phxfb_drr_transitions) dcn_pg=$(sysctl -n debug.phxfb_dcn_pg)"
+      echo "drr: en=$(sysctl -n debug.phxfb_drr) cur=$(sysctl -n debug.phxfb_drr_cur_hz)Hz range=$(sysctl -n debug.phxfb_drr_min_hz)..$(sysctl -n debug.phxfb_drr_max_hz)Hz transitions=$(sysctl -n debug.phxfb_drr_transitions) dcn_pg=$(sysctl -n debug.phxfb_dcn_pg) slot1_idle_hz=$(sysctl -n debug.phxfb_vbl_slot1_idle_hz 2>/dev/null || echo n/a)"
     fi
     if sysctl -n debug.vi2c_amd_verified >/dev/null 2>&1; then
       echo "vi2c_amd_gate: en=$(sysctl -n debug.vi2c_amd_gate) verified=$(sysctl -n debug.vi2c_amd_verified) skips=$(sysctl -n debug.vi2c_skips) reads=$(sysctl -n debug.vi2c_reads)"

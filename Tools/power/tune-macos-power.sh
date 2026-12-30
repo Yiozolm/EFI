@@ -304,7 +304,7 @@ install_agent() {
       say "WARN: clang failed to compile panel-rate.c (install Command Line Tools: xcode-select --install); continuing without auto refresh-rate drop"
     fi
     if [[ -f "$SCRIPT_DIR/amd-cpu-pm.c" ]]; then
-      if clang -O2 -Wall -Wextra -o "$LIBEXEC/redmibook-amd-cpu-pm" "$SCRIPT_DIR/amd-cpu-pm.c" \
+      if clang -O2 -Wall -Wextra -Werror -o "$LIBEXEC/redmibook-amd-cpu-pm" "$SCRIPT_DIR/amd-cpu-pm.c" \
           -framework CoreFoundation -framework IOKit 2>/dev/null; then
         chown root:wheel "$LIBEXEC/redmibook-amd-cpu-pm"
         chmod 755 "$LIBEXEC/redmibook-amd-cpu-pm"
@@ -354,6 +354,8 @@ ac_gfx_mhz=2700
 ac_fclk_mhz=1600
 ac_soc_mhz=1200
 vbl_unstaged=1
+bat_wait_spin_us=10
+ac_wait_spin_us=50
 cpu_cc6=1
 cpu_epp=1
 cpu_cppc_cap=1
@@ -378,7 +380,7 @@ EOF
       "bat_gfx_mhz=400" "bat_fclk_mhz=400" "bat_soc_mhz=400" \
       "dark_gfx_mhz=400" "dark_fclk_mhz=400" "dark_soc_mhz=400" \
       "ac_gfx_mhz=2700" "ac_fclk_mhz=1600" "ac_soc_mhz=1200" \
-      "vbl_unstaged=1" "cpu_cc6=1" "cpu_epp=1" \
+      "vbl_unstaged=1" "bat_wait_spin_us=10" "ac_wait_spin_us=50" "cpu_cc6=1" "cpu_epp=1" \
       "cpu_cppc_cap=1" "bat_cppc_min=16" "bat_cppc_max=75" "dark_cppc_max=42" \
       "bat_epp=240" "dark_epp=255" "ac_epp=0"; do
       k="${kv%%=*}"

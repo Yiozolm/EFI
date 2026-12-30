@@ -1,9 +1,9 @@
 # Power Optimization TODO & Engineering Backlog (Redmi Book Pro 15 2023)
 
-> **Recorded:** 2026-12-30 (updated after Track 1 & Track 2 live verification)  
+> **Recorded:** 2026-12-30 (updated after Track 1, Track 2, and Round-2 Fix Runbook live verification)  
 > **Repos covered:**
-> - `EFI` (`nullarc-native-mode`, baseline `68a1539` + `PhxBringup` build 38)
-> - `nullarc` (`redmibook-15bf`, baseline `c697c0b`)
+> - `EFI` (`nullarc-native-mode`, `PhxBringup` build 39 + Round-2 `Tools/power/` hardening)
+> - `nullarc` (`redmibook-15bf`, `PhxBringup` build 39 `317d656` + Round-2 `PhxAccel` fixes)
 > - Reference architecture: `UniXNU-xiaomipad8pro` (`v1.2.1`, `e85c960a2`)
 >
 > **Golden Rule (One Change At A Time):**  
@@ -76,8 +76,8 @@ If macOS freezes, loses input, or fails to boot after power tuning:
 ### 2.1 `src/phxaccel/accel/phxfb.cpp` — Demand-Driven VBL (0 Hz Static Idle) & Battery 60 Hz Pacing
 - [x] **Implement real `PhxAMDFB::setInterruptState(void *iref, UInt32 state)`** (`nullarc@1404ccb`)
   - Implemented per-slot atomic `enabled` tracking in `fVbl[4]` with lock-free Dekker stop/kick (`fVblArmed` / `fVblSlowWait`), `phxVblNotifyPresent()` kick from `NVDisplayPipe::performTransaction()`, single-shot DRR idle-drop tick before stopping into 0 Hz static idle, preserved 2 Hz heartbeat during `fBlDark` when a slot remains enabled (avoiding the `b55302b` WindowServer dark-flush deadlock), and runtime kill switch/telemetry sysctls (`debug.phxfb_vbl_ondemand=1`, `phxfb_vbl_en_mask`, `phxfb_vbl_stops`, `phxfb_vbl_kicks`).
-  - Live-verified on hardware: `debug.phxfb_vbl_ondemand=1`, `phxfb_drr_cur_hz` drops `120 -> 48`, and `phxfb_vbl_en_mask` drops `3 -> 2` when idle (Slot 0 `IOFramebuffer` disables VBL on demand, while Slot 1 `IOAccelDisplayPipe` stays enabled at 48 Hz).
-  - *Follow-up (optional)*: add safe idle throttling/gating for Slot 1 (`IOAccelDisplayPipe`) when `slot0 == 0 && !gPhxVsyncPending && gDrrInIdle` to drop static-desktop VBL from 48 Hz down to 0–2 Hz.
+  - Live-verified on hardware: `debug.phxfb_vbl_ondemand=1`, `phxfb_drr_cur_hz` drops `120 -> 48`, and `phxfb_vbl_en_mask` drops `3 -> 2` when idle (Slot 0 `IOFramebuffer` disables VBL on demand, while Slot 1 `IOAccelDisplayPipe` stays enabled).
+  - **Completed in Round 2 (Fix 3B):** added `debug.phxfb_vbl_slot1_idle_hz` (default `2`, kill switch `0`, range `1..10`) with Dekker `SEQ_CST` + post-enter `fVblSlowWait` re-arm guard, dropping awake idle VBL from `48/s` to `~2–7/s` (live 5 s static sample: `7 VBL/s` / `39 ticks` with `kicks=+2`, `drr_cur=48`, `gfxoff=1`, instant smooth 120 Hz wakeup).
 - [x] **Fix `displayPower()` early return when `!fBacklight`** (`nullarc@1404ccb`)
   - Removed `!fBacklight` from the early return so `fBlDark`, `gPhxBacklightDark`, and VBL timer transitions still execute even when `-phxbloff` is set or PWM fails to attach (while still guarding PWM MMIO reads/writes with `if (fBacklight)`).
 - [x] **Add battery refresh-rate pacing / dynamic refresh rate (`PhxDRR`)** (`nullarc@1404ccb`, `EFI@891f0c5`)
@@ -89,9 +89,9 @@ If macOS freezes, loses input, or fails to boot after power tuning:
 - [x] **Make `hangTick()` on-demand (zero idle wakeups)** (`nullarc@f0713da`, build 38)
   - Armed `hangCall` only from `gpuSubmit()` and `deferClient()` via `armHangLocked()`; `hangTick()` stops re-arming when `hasPendingHangWorkLocked()` sees both queues and `retiringClients` idle; `setPowerState(0)` cancels `hangCall` and `setPowerState(1)` re-arms only if pending work exists.
   - Live-verified on hardware (`phx-build = 38`): `debug.phx_hang_ticks` stops ticking (`0/s`) as soon as queues drain and `debug.phx_gfxoff_active=1`.
-- [x] **Eliminate 1 ms 100%-CPU busy-spin in `doWaitSeq()`** (`nullarc@f0713da`, build 37+)
-  - Implemented via `sysctl debug.phx_wait_spin_us` (range `0..1000`, default `50` µs) backed by `PhxBringup::waitSleepUs()` instead of unconditionally spinning 1,000 µs.
-  - *Optional follow-up:* wire `battery-saver-agent.sh` to lower `debug.phx_wait_spin_us` (e.g. `0`–`20` µs) in Save mode.
+- [x] **Eliminate 1 ms 100%-CPU busy-spin in `doWaitSeq()`** (`nullarc@f0713da`, build 37+; hardened in build 39 `317d656`)
+  - Implemented via `sysctl debug.phx_wait_spin_us` (range `0..1000`, default `50` µs) backed by `PhxBringup::waitSleepUs()` instead of unconditionally spinning 1,000 µs; switched to `THREAD_UNINT` (clamped `<= 1000 µs`) in build 39 (Fix 2B) so pending signals cannot trigger a tight spin.
+  - Wired into `battery-saver-agent.sh` & `tune-macos-power.sh` in Round 2 (Fix 4E: `bat_wait_spin_us=10`, `ac_wait_spin_us=50`, restored on AC / `--restore`).
 
 ### 2.3 `tools/phxctl/phxboot.sh` & `bringup5.sh`
 - [x] **Eliminate `watch_hangs()` 15 s eternal `ls | grep` polling loop** (`nullarc@c697c0b`)
@@ -99,6 +99,36 @@ If macOS freezes, loses input, or fails to boot after power tuning:
   - Live-verified on hardware: `/Users/Shared/gpu/phxctl/phxwatch /Library/Logs/DiagnosticReports` resident under `phxboot.sh` with 0 periodic polling.
 - [x] **Apply GC 11.0.1 clock/power gating in kernel (`PhxBringup` build 37)**
   - Superseded the `bringup5.sh` `0xec48` workaround with kernel-managed full GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG (`PhxBringup::setCgPgEnabled()`, `debug.phx_cgpg=1`) in `PhxBringup` build 37 (`891f0c5`), automatically preferred by `battery-saver-agent.sh` (with `0xec48` userland fallback kept for older builds).
+
+---
+
+## Round 2 — Concurrency, Dark-Mode DRR, Slot-1 Idle VBL & Userland Hardening (`AGENT-FIX-RUNBOOK-R2.md`)
+
+- [x] **Phase 1 — Live `PciRoot(0x1)` ASPM Pre-Flight Audit**
+  - Verified on hardware via `ioreg`: `PCI0` matches `PciRoot(0x1)`, and `"pci-aspm-default" = 2` (L1) is active on all 4 entries (`GPP6@20002`, Intel AX210 `WLAN@0` `8086:2725`, `GPP8@20004`, KIOXIA BG5 `NVME@0` `1e0f:000c`).
+  - Board HDA (`pci1022,15e3@0,6`) has no `AppleHDA`/`AppleALC` loaded on macOS Tahoe, so the legacy `PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x6)` key is unused (left untouched to avoid unnecessary ESP edits).
+- [x] **Phase 2 — `PhxBringup.kext` Build 39 (`nullarc@317d656`, `EFI@cea24b2`)**
+  - **Fix 2A (CRITICAL):** Removed `beginAccess()`/`endAccess()` from `gfxOffIdleWork()` to eliminate the ABBA deadlock with `PhxBringup::stop()` holding `IORWLockWrite(lifecycleLock)` across `thread_call_cancel_wait(gfxOffCall)`; serialized re-arm checks under `gfxOffLock`.
+  - **Fix 2B (MEDIUM):** Switched `waitSleepUs()` to `THREAD_UNINT` (clamped `<= 1000 µs`) to prevent signal-induced tight spins in `doWaitSeq()`.
+  - **Fix 2C (MEDIUM):** Retried `PHX_PPSMC_DisallowGfxOff` once after `IODelay(200)` on failure and kept `gfxOffAllowed`/`gGfxOffActive` honest if both fail.
+  - Verified live (`phx-build = 39`, identical undefined KPI symbols vs build 38, `gfxoff entries/exits = 156/156`, `0` hang kills).
+- [x] **Phase 3 — `PhxAccel.kext` Dark 48 Hz DRR, Slot-1 2 Hz Idle VBL & Atomics**
+  - **Fix 3A (HIGH):** `PhxAMDFB::displayPower(false)` locks hardware `OTG_V_TOTAL` at `drrIdleTargetMilliHz()` (48 Hz) when `gDrrEnable`; `displayPower(true)` immediately restores `drrActiveTargetMilliHz()` (120 Hz); `setDrrEnabled(true)` and `recalibrateBase()` also respect `fBlDark`.
+  - **Fix 3B (HIGH ROI):** Added `debug.phxfb_vbl_slot1_idle_hz` (default `2`, `0` = off, `1..10`) slow-pacing Slot-1 idle VBL with Dekker `SEQ_CST` re-check and post-enter 1 ms re-arm guard.
+  - **Fix 3C (MINOR):** Replaced `IODelay(25000)` with `IOSleep(25)` in `recalibrateBase()` and atomized `fFrameNs` / `gPhxFrameAbs` loads/stores across `phxfb.cpp` and `nvrm-accel.cpp`.
+- [x] **Phase 4 — `Tools/power/` Userland Fixes**
+  - **Fix 4A (HIGH):** `battery-saver-agent.sh` `drr_apply dark` keeps `debug.phxfb_drr=1` (no longer resets to `0` / 120 Hz during display sleep).
+  - **Fix 4B (MEDIUM):** `amd-cpu-pm.c` `CMD_CAP` uses `sigprocmask(SIG_BLOCK, ...)` + `sigsuspend(&oldmask)` (eliminates signal-before-`pause()` hang race; verified 100/100 immediate-`SIGTERM` iterations exit 0 and `clang -O2 -Wall -Wextra -Werror` 0 warnings).
+  - **Fix 4C (MEDIUM):** `cpu_cppc_cap_restore()` & `cpu_cppc_cap_apply()` verify `pgrep -x redmibook-amd-cpu-pm` before signalling/reusing a saved PID.
+  - **Fix 4E (MINOR):** Wired `bat_wait_spin_us=10` / `ac_wait_spin_us=50` for `debug.phx_wait_spin_us` in `battery-saver-agent.sh` and `tune-macos-power.sh` (12/12 unit tests PASS).
+- [x] **Phase 5 — Live Hardware Verification Summary (Battery, 2026-12-30)**
+  - **Dark-mode DRR check (`/tmp/dark-drr-check.log`):** `dark_drr=48`, `dark_drr_en=1`, `dark_drr2=48`, `dark_gfxoff=1`, `dark_vbl = 10 ticks / 5 s (2.0 VBL/s)`, clean wake back to `save` (`cppc_lim=16..75`, `epp=240`, `wait_spin_us=10`).
+  - **Static awake desktop VBL check:** `static VBL/s = 7 (delta=39 over 5 s, kicks=+2, en_mask=2, drr_cur=48, gfxoff=1)` vs `48 VBL/s` prior (-85%), smooth instant 120 Hz wakeup on mouse/window input.
+  - **Battery `power-audit.sh` Before (`15:14:28`, b37) vs After (`16:41:44`, b39 + R2, 3 min post-boot):**
+    - Battery draw: **`-29.85 W` → `-15.65 W`** (**-14.20 W / -47.6%**); `TimeRemaining`: `126 min` → **`226 min`** (**+79%**).
+    - SoC package power / temp: `18.08 W` (`48.2°C`) → **`8.25 W`** (`42.6°C`; static bisect floor `4.97 W`).
+    - Total `TMR (0xdd)` interrupts: `276.4/s` → **`141.9/s`** (**-48.7%**); `IPI (0xde)`: `287.2/s` → **`200.2/s`** (**-30.3%**).
+    - `ALL_TASKS` idle wakeups / CPU time: `265.6/s` (`215.6 ms/s`) → **`161.9/s`** (**`106.0 ms/s`**); 5 s CPU idle `92.28%` → **`98.10%`**.
 
 ---
 

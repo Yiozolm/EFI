@@ -194,9 +194,20 @@ int main(int argc, char **argv)
         break;
     }
     case CMD_CAP: {
+        sigset_t mask, oldmask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGTERM);
+        sigaddset(&mask, SIGINT);
+        sigaddset(&mask, SIGHUP);
+        if (sigprocmask(SIG_BLOCK, &mask, &oldmask) != 0) {
+            perror("amd-cpu-pm: sigprocmask");
+            rc = 1;
+            break;
+        }
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_sig;
+        sigemptyset(&sa.sa_mask);
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGINT, &sa, NULL);
         sigaction(SIGHUP, &sa, NULL);
@@ -204,12 +215,15 @@ int main(int argc, char **argv)
         if (kr != KERN_SUCCESS) {
             fprintf(stderr, "amd-cpu-pm: setCppcPerfLimits(%llu, %llu) failed (0x%08x)\n",
                     (unsigned long long)in[0], (unsigned long long)in[1], kr);
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             rc = 1;
         } else {
             printf("cppc_cap=%llu..%llu\n", (unsigned long long)in[0], (unsigned long long)in[1]);
             fflush(stdout);
             /* Kernel lifts limits automatically on IOServiceClose / process exit */
-            while (!g_stop) pause();
+            while (!g_stop)
+                sigsuspend(&oldmask);
+            sigprocmask(SIG_SETMASK, &oldmask, NULL);
             rc = 0;
         }
         break;
