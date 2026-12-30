@@ -194,7 +194,9 @@
     - `ioreg -rw0 -c AppleSmartBattery`：`CycleCount = 72`（`LegacyBatteryInfo`、`BatteryData` 同步为 `72`，`MaxCapacity=3754` / `DesignCapacity=4663`、`Manufacturer=SUNWODA`、`DeviceName=R15B06W` 均无回退）。
     - `system_profiler SPPowerDataType`：`Cycle Count: 72`、`Condition: Normal`。
     - AppleSMC 实时键：`B0CT [ui16] = 0048 (72)`；`BATTBIX` SSDT 加载正常。
-  - [ ] **[高 ROI] 停用假光感 `SSDT-ALS0.aml` A/B 测试**：在 `config.plist` 中禁用 `SSDT-ALS0.aml`，验证重启后亮度记忆、亮度调节与休眠唤醒无回退（省去 `AppleSMCLMU` `89 ms` 启动开销）。
+  - [x] **[高 ROI] 停用并清理假光感 `SSDT-ALS0.{aml,dsl}`**：A/B 重启实测通过，已从仓库 `config.plist` 与 `EFI/OC/ACPI/` 彻底移除：
+    - `ALS0` 节点已消失、`AppleSMCLMU` 不再加载（省去 `85 ms` 无用驱动挂载），`BrightnessKeys` 与 `PhxAccel` 正常，`CycleCount = 72` 无回退；亮度快捷键、控制中心滑块与息屏唤醒均正常。
+    - 对照停用前后两次开机 `corebrightnessd` 日志完全一致（均报 `Found 0 useful devices: ()` / `color ALS unavailable`）；同时确认重启后亮度回 100% 属 `PhxAccel`（`PhxBacklight`）尚未读写 NVRAM `backlight-level` 的既有行为，与 `SSDT-ALS0` 无关（后续如需跨重启记忆亮度，归口 `nullarc` 侧补 `backlight-level`）。
   - [ ] **[中 ROI / 按需] 蓝牙 BLE Continuity 测试 & AC `pmset` 精简**：单步在 `boot-args` 加入 **`-kgpble`**（备回退 U 盘）实测与 iPhone/iPad 的 Handoff / 通用剪贴板；按需关闭 AC 模式下 `pmset -c womp 0 powernap 0`（视 Handoff 测试情况决定 `proximitywake`）。
   - [ ] **[中 ROI / 按需] 键盘 Fn 键与 `Fn+K` 映射**：按需通过 `_Q24 → XQ24` 恢复 `Fn+K` 硬件三档切换（注意与 `Tools/power/battery-saver-agent.sh` 的 CPPC 策略协同），并为所需小米 Fn 键（截屏、小爱/AI、麦克风静音、触控板开关等）编写 `Notify(KBC0, 0x03xx/0x04xx)` SSDT 桥接。
   - [ ] **[中 ROI / 归口 `Tools/power/`] CPU `CPB` / `STAPM` 控温扩展**：按需在 `Tools/power/amd-cpu-pm.c` 接入 `setCPBState`（sel 12/19）与移动版 `setPowerLimits`（sel 41），与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐。
