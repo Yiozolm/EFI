@@ -302,8 +302,18 @@ install_agent() {
     else
       say "WARN: clang failed to compile panel-rate.c (install Command Line Tools: xcode-select --install); continuing without auto refresh-rate drop"
     fi
+    if [[ -f "$SCRIPT_DIR/amd-cpu-pm.c" ]]; then
+      if clang -O2 -Wall -Wextra -o "$LIBEXEC/redmibook-amd-cpu-pm" "$SCRIPT_DIR/amd-cpu-pm.c" \
+          -framework CoreFoundation -framework IOKit 2>/dev/null; then
+        chown root:wheel "$LIBEXEC/redmibook-amd-cpu-pm"
+        chmod 755 "$LIBEXEC/redmibook-amd-cpu-pm"
+        say "compiled and installed $LIBEXEC/redmibook-amd-cpu-pm"
+      else
+        say "WARN: clang failed to compile amd-cpu-pm.c; continuing without AMDRyzenCPUPowerManagement CLI"
+      fi
+    fi
   else
-    say "WARN: clang not found; skipping panel-rate helper (install CLT with xcode-select --install to enable 120->60 Hz auto drop)"
+    say "WARN: clang not found; skipping native helpers"
   fi
 
   install -o root -g wheel -m 755 "$SCRIPT_DIR/battery-saver-agent.sh" "$LIBEXEC/redmibook-battery-saver"
@@ -317,8 +327,41 @@ battery_hz=60
 defer=1
 awdl=0
 lw_audiomxd=1
+gpu_cg=1
+gpu_smu=1
+dark_smu=1
+bat_gfx_mhz=800
+bat_fclk_mhz=800
+bat_soc_mhz=400
+dark_gfx_mhz=800
+dark_fclk_mhz=400
+dark_soc_mhz=400
+ac_gfx_mhz=2700
+ac_fclk_mhz=1600
+ac_soc_mhz=1200
+vbl_unstaged=1
+cpu_cc6=1
+cpu_epp=1
+bat_epp=240
+dark_epp=255
+ac_epp=0
 EOF
     chmod 644 "$STATE_DIR/conf"
+  else
+    # Add any newly introduced keys without overwriting existing user preferences
+    local kv k
+    for kv in \
+      "gpu_cg=1" "gpu_smu=1" "dark_smu=1" \
+      "bat_gfx_mhz=800" "bat_fclk_mhz=800" "bat_soc_mhz=400" \
+      "dark_gfx_mhz=800" "dark_fclk_mhz=400" "dark_soc_mhz=400" \
+      "ac_gfx_mhz=2700" "ac_fclk_mhz=1600" "ac_soc_mhz=1200" \
+      "vbl_unstaged=1" "cpu_cc6=1" "cpu_epp=1" \
+      "bat_epp=240" "dark_epp=255" "ac_epp=0"; do
+      k="${kv%%=*}"
+      if ! grep -Eq "^[[:space:]]*${k}[[:space:]]*=" "$STATE_DIR/conf" 2>/dev/null; then
+        printf '%s\n' "$kv" >> "$STATE_DIR/conf"
+      fi
+    done
   fi
 
   launchctl bootout "system/$DAEMON_LABEL" >/dev/null 2>&1 || true
@@ -332,7 +375,7 @@ remove_agent() {
     "$LIBEXEC/redmibook-battery-saver" --restore >/dev/null 2>&1 || true
   fi
   launchctl bootout "system/$DAEMON_LABEL" >/dev/null 2>&1 || true
-  rm -f "$DAEMON_PLIST" "$LIBEXEC/redmibook-battery-saver" "$LIBEXEC/redmibook-panel-rate"
+  rm -f "$DAEMON_PLIST" "$LIBEXEC/redmibook-battery-saver" "$LIBEXEC/redmibook-panel-rate" "$LIBEXEC/redmibook-amd-cpu-pm"
   say "stopped and removed $DAEMON_LABEL"
 }
 

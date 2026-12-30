@@ -6,11 +6,18 @@
 # plus the optional local panel-rate binary compiled from Tools/power/panel-rate.c.
 #
 # Behavior:
-#   - Listens on powerd's Darwin notifications (0 polling while logged in):
+#   - Listens on Darwin notifications (0 polling while logged in):
 #       com.apple.system.powersources.source
 #       com.apple.system.lowpowermode
-#   - Enters Save mode when on Battery Power OR Low Power Mode is enabled (debounced 30 s,
-#     never before 90 s of uptime). Restores Normal mode immediately on AC with LPM off.
+#       com.apple.iokit.hid.displayStatus
+#   - Enables GC 11.0.1 MGCG + FGCG clock gating (0xec48 via RLC safe mode) whenever nullarc
+#     RLC is active (~15 W / -10 C idle savings with zero performance cost).
+#   - Three power modes:
+#       normal: AC power, LPM off, display awake -> full SMU clocks (2700/1600/1200 MHz), VBL staged
+#       save:   Battery or LPM on, display awake -> SMU tri-clock cap (800/800/400 MHz),
+#               unstaged VBL (debug.phxfb_vbl_staged=0), panel rate drop, taskpolicy -b
+#       dark:   Display asleep (battery or AC)   -> deep-idle SMU clocks (800/400/400 MHz),
+#               unstaged VBL, instant restore on display wake (0 s delay)
 #   - Every start/restart restores any prior run's actions first, so a crash or reboot never
 #     leaves the system throttled or stuck at 60 Hz.
 #   - Kill switch: `sudo touch /private/var/db/redmibook-power/off` (restores all & disarms).
@@ -20,6 +27,24 @@
 #       defer=1         # taskpolicy -b on heavy background daemons listed in defer.list
 #       awdl=0          # opt-in (1): bring awdl0 down in Save mode (if AWDL causes >250 wakeups/s)
 #       lw_audiomxd=1   # stop spinning audiomxd ONLY while nobody is logged in; SIGCONT on login
+#       gpu_cg=1        # enable GC 11.0.1 MGCG+FGCG clock gating (0xec48 clear 0x0726)
+#       gpu_smu=1       # apply SMU 13.0.4 tri-clock caps (GFX/FCLK/SOC) in Save/Dark modes
+#       dark_smu=1      # apply deep-idle SMU clocks while display is asleep
+#       bat_gfx_mhz=800 # Save-mode GFX soft max MHz
+#       bat_fclk_mhz=800# Save-mode FCLK soft max MHz
+#       bat_soc_mhz=400 # Save-mode SOCCLK soft max MHz
+#       dark_gfx_mhz=800# Dark-mode GFX soft max MHz
+#       dark_fclk_mhz=400# Dark-mode FCLK soft max MHz
+#       dark_soc_mhz=400# Dark-mode SOCCLK soft max MHz
+#       ac_gfx_mhz=2700 # Normal-mode GFX soft max MHz
+#       ac_fclk_mhz=1600# Normal-mode FCLK soft max MHz
+#       ac_soc_mhz=1200 # Normal-mode SOCCLK soft max MHz
+#       vbl_unstaged=1  # set debug.phxfb_vbl_staged=0 in Save/Dark (~-140 TMR IRQs/s)
+#       cpu_cc6=1       # enable AMD CC6 deep idle when AMDRyzenCPUPowerManagement is loaded
+#       cpu_epp=1       # set Zen 4 CPPC EPP (Save=240, Dark=255, Normal=0) when loaded
+#       bat_epp=240     # Save-mode CPPC EPP (0=perf .. 255=power-save)
+#       dark_epp=255    # Dark-mode CPPC EPP
+#       ac_epp=0        # Normal-mode CPPC EPP
 #
 # Usage (root):
 #   redmibook-battery-saver                   # run event loop (invoked by LaunchDaemon)
@@ -31,12 +56,17 @@ set -u
 
 SRC_NOTE="com.apple.system.powersources.source"
 LPM_NOTE="com.apple.system.lowpowermode"
+DISP_NOTE="com.apple.iokit.hid.displayStatus"
 STATE_DIR="/private/var/db/redmibook-power"
 CONF="$STATE_DIR/conf"
 DEFER_LIST="$STATE_DIR/defer.list"
 PANEL_RATE="/usr/local/libexec/redmibook-panel-rate"
+AMD_CPU_PM="/usr/local/libexec/redmibook-amd-cpu-pm"
+PHXCTL="/Users/Shared/gpu/phxctl/phxctl"
+LOCK_DIR="$STATE_DIR/lock"
 
 DEBOUNCE="${REDMIBOOK_SAVER_DEBOUNCE:-30}"
+DARK_DEBOUNCE="${REDMIBOOK_SAVER_DARK_DEBOUNCE:-5}"
 MIN_UP="${REDMIBOOK_SAVER_MIN_UP:-90}"
 
 notify_pid=""
@@ -94,15 +124,58 @@ power_source() {
 }
 
 lpm_state() {
-  v=$(notifyutil -g "$LPM_NOTE" 2>/dev/null | awk '{print $2}')
+  # pmset -g reports the live active lowpowermode for the current power source;
+  # notifyutil -g com.apple.system.lowpowermode can stay 1 after plugging in AC.
+  v=$(pmset -g 2>/dev/null | awk '$1 == "lowpowermode" { print $2; exit }')
   case "$v" in
     0|1) echo "$v" ;;
-    *)   echo 0 ;;
+    *)
+      v=$(notifyutil -g "$LPM_NOTE" 2>/dev/null | awk '{print $2}')
+      case "$v" in
+        0|1) echo "$v" ;;
+        *)   echo 0 ;;
+      esac
+      ;;
+  esac
+}
+
+display_status() {
+  # On nullarc PhxAMDFB, com.apple.iokit.hid.displayStatus can stay 0 at boot
+  # even while the panel is awake. IODisplayWrangler CurrentPowerState (0=asleep,
+  # 1..4=awake) is always authoritative.
+  ps=$(ioreg -r -c IODisplayWrangler -d 1 2>/dev/null | sed -n 's/.*"CurrentPowerState"=\([0-9][0-9]*\).*/\1/p' | head -n 1)
+  case "$ps" in
+    0) echo 0 ;;
+    [1-9]*) echo 1 ;;
+    *) echo 1 ;;
   esac
 }
 
 cur_state() { cat "$STATE_DIR/state" 2>/dev/null || echo normal; }
 set_state() { printf '%s\n' "$1" > "$STATE_DIR/state.new" && mv -f "$STATE_DIR/state.new" "$STATE_DIR/state"; }
+
+acquire_lock() {
+  _tries=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    _owner=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$_owner" ] && ! kill -0 "$_owner" 2>/dev/null; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      continue
+    fi
+    _tries=$((_tries + 1))
+    [ "$_tries" -ge 100 ] && return 1
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+  return 0
+}
+
+release_lock() {
+  _owner=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [ -z "$_owner" ] || [ "$_owner" = "$$" ]; then
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+  fi
+}
 
 # ---- 1. Refresh rate (120 Hz <-> 60 Hz) via CoreGraphics in console Aqua session ----
 rate_apply() {
@@ -258,28 +331,280 @@ start_lw_guard_if_needed() {
   lw_pid=$!
 }
 
+# ---- 5. GC 11.0.1 MGCG + FGCG clock gating (0xec48 via RLC safe mode 0xa980) ----
+phx_read_reg() {
+  [ -x "$PHXCTL" ] || return 1
+  "$PHXCTL" regs "$1" 2>/dev/null | awk -F': ' '/0x[0-9a-fA-F]+:/ { print $2; exit }'
+}
+
+phx_rlc_ready() {
+  v=$(phx_read_reg 0xec00) || return 1
+  case "$v" in
+    0x[0-9a-fA-F]*)
+      [ $((v & 1)) -eq 1 ] && return 0
+      ;;
+  esac
+  return 1
+}
+
+rlc_write_mgcg() {
+  # $1 = target hex value for regRLC_CGTT_MGCG_OVERRIDE (0xec48)
+  target="$1"
+  "$PHXCTL" wreg 0xa980 0x3 >/dev/null 2>&1 || return 1
+  i=0
+  ready=0
+  while [ "$i" -lt 20 ]; do
+    sm=$(phx_read_reg 0xa980) || break
+    case "$sm" in
+      0x[0-9a-fA-F]*)
+        if [ $((sm & 1)) -eq 0 ]; then
+          ready=1
+          break
+        fi
+        ;;
+    esac
+    i=$((i + 1))
+    sleep 0.01 2>/dev/null || sleep 1
+  done
+  rc=1
+  if [ "$ready" -eq 1 ]; then
+    "$PHXCTL" wreg 0xec48 "$target" >/dev/null 2>&1 && rc=0
+  fi
+  "$PHXCTL" wreg 0xa980 0x1 >/dev/null 2>&1 || true
+  return "$rc"
+}
+
+gpu_cg_apply() {
+  [ "$(conf_get gpu_cg 1)" = 1 ] || return 0
+  phx_rlc_ready || return 0
+  cur=$(phx_read_reg 0xec48) || return 0
+  case "$cur" in
+    0x[0-9a-fA-F]*) ;;
+    *) return 0 ;;
+  esac
+  # Clear MGCG (0x0026) + SRAM FGCG (0x0100) + Repeater FGCG (0x0200) + PerfClk (0x0400) = 0x0726
+  want_num=$((cur & ~0x0726))
+  want=$(printf '0x%08x' "$want_num")
+  if [ ! -f "$STATE_DIR/saved.gpu_cg" ]; then
+    printf '%s\n' "$cur" > "$STATE_DIR/saved.gpu_cg"
+  fi
+  if [ "$((cur))" -eq "$((want_num))" ]; then
+    return 0
+  fi
+  if rlc_write_mgcg "$want"; then
+    say "gpu-cg: GC 11.0.1 MGCG+FGCG enabled (0xec48: $cur -> $want)"
+  else
+    say "gpu-cg: failed to write 0xec48 (safe mode busy)"
+  fi
+}
+
+gpu_cg_restore() {
+  [ -f "$STATE_DIR/saved.gpu_cg" ] || return 0
+  orig=$(cat "$STATE_DIR/saved.gpu_cg" 2>/dev/null || true)
+  rm -f "$STATE_DIR/saved.gpu_cg"
+  case "$orig" in
+    0x[0-9a-fA-F]*) ;;
+    *) return 0 ;;
+  esac
+  phx_rlc_ready || return 0
+  if rlc_write_mgcg "$orig"; then
+    say "gpu-cg: restored 0xec48 -> $orig"
+  fi
+}
+
+# ---- 6. SMU 13.0.4 tri-clock soft caps (GFX=0x1B, FCLK=0x1E, SOC=0x1D) ----
+phx_smu_ok() {
+  "$PHXCTL" smu "$1" "$2" 2>/dev/null | grep -q 'resp 0x01 (OK)'
+}
+
+gpu_smu_apply() {
+  # $1 = profile (save | dark)
+  [ "$(conf_get gpu_smu 1)" = 1 ] || return 0
+  prof="$1"
+  prev=$(cat "$STATE_DIR/gpu_smu.profile" 2>/dev/null || true)
+  [ "$prev" = "$prof" ] && return 0
+  phx_rlc_ready || return 0
+  if [ "$prof" = dark ]; then
+    gfx=$(conf_get dark_gfx_mhz 800)
+    fclk=$(conf_get dark_fclk_mhz 400)
+    soc=$(conf_get dark_soc_mhz 400)
+  else
+    gfx=$(conf_get bat_gfx_mhz 800)
+    fclk=$(conf_get bat_fclk_mhz 800)
+    soc=$(conf_get bat_soc_mhz 400)
+  fi
+  if phx_smu_ok 0x1b "$gfx" && phx_smu_ok 0x1e "$fclk" && phx_smu_ok 0x1d "$soc"; then
+    printf '%s\n' "$prof" > "$STATE_DIR/gpu_smu.profile"
+    say "gpu-smu: profile=$prof (GFX<=${gfx} FCLK<=${fclk} SOC<=${soc} MHz)"
+  else
+    say "gpu-smu: failed to apply profile=$prof"
+  fi
+}
+
+gpu_smu_restore() {
+  [ -f "$STATE_DIR/gpu_smu.profile" ] || return 0
+  rm -f "$STATE_DIR/gpu_smu.profile"
+  phx_rlc_ready || return 0
+  gfx=$(conf_get ac_gfx_mhz 2700)
+  fclk=$(conf_get ac_fclk_mhz 1600)
+  soc=$(conf_get ac_soc_mhz 1200)
+  if phx_smu_ok 0x1b "$gfx" && phx_smu_ok 0x1e "$fclk" && phx_smu_ok 0x1d "$soc"; then
+    say "gpu-smu: restored normal clocks (GFX<=${gfx} FCLK<=${fclk} SOC<=${soc} MHz)"
+  else
+    say "gpu-smu: warn: failed to restore clocks"
+  fi
+}
+
+# ---- 7. PhxAMDFB unstaged VBL timer (cuts ~140 TMR IRQs/s) ----
+vbl_apply() {
+  [ "$(conf_get vbl_unstaged 1)" = 1 ] || return 0
+  cur=$(sysctl -n debug.phxfb_vbl_staged 2>/dev/null || true)
+  case "$cur" in
+    0|1) ;;
+    *) return 0 ;;
+  esac
+  if [ ! -f "$STATE_DIR/saved.vbl_staged" ]; then
+    printf '%s\n' "$cur" > "$STATE_DIR/saved.vbl_staged"
+  fi
+  [ "$cur" = 0 ] && return 0
+  if sysctl -w debug.phxfb_vbl_staged=0 >/dev/null 2>&1; then
+    say "vbl: debug.phxfb_vbl_staged=0 (was $cur)"
+  fi
+}
+
+vbl_restore() {
+  [ -f "$STATE_DIR/saved.vbl_staged" ] || return 0
+  orig=$(cat "$STATE_DIR/saved.vbl_staged" 2>/dev/null || true)
+  rm -f "$STATE_DIR/saved.vbl_staged"
+  case "$orig" in
+    0|1) sysctl -w "debug.phxfb_vbl_staged=$orig" >/dev/null 2>&1 && say "vbl: restored debug.phxfb_vbl_staged=$orig" || true ;;
+  esac
+}
+
+# ---- 8. AMD Zen 4 CPU CC6 deep idle & CPPC EPP (when AMDRyzenCPUPowerManagement is loaded) ----
+cpu_cc6_apply() {
+  [ "$(conf_get cpu_cc6 1)" = 1 ] || return 0
+  [ -x "$AMD_CPU_PM" ] || return 0
+  [ -f "$STATE_DIR/cpu_cc6.on" ] && return 0
+  if "$AMD_CPU_PM" c6 1 >/dev/null 2>&1; then
+    printf '1\n' > "$STATE_DIR/cpu_cc6.on"
+    say "cpu-pm: AMD CC6 deep idle enabled"
+  fi
+}
+
+cpu_cc6_restore() {
+  [ -f "$STATE_DIR/cpu_cc6.on" ] || return 0
+  rm -f "$STATE_DIR/cpu_cc6.on"
+  [ -x "$AMD_CPU_PM" ] || return 0
+  "$AMD_CPU_PM" c6 0 >/dev/null 2>&1 && say "cpu-pm: AMD CC6 deep idle disabled" || true
+}
+
+cpu_epp_apply() {
+  # $1 = profile (save | dark | normal)
+  [ "$(conf_get cpu_epp 1)" = 1 ] || return 0
+  [ -x "$AMD_CPU_PM" ] || return 0
+  prof="$1"
+  prev=$(cat "$STATE_DIR/cpu_epp.profile" 2>/dev/null || true)
+  [ "$prev" = "$prof" ] && return 0
+  case "$prof" in
+    dark)   epp=$(conf_get dark_epp 255) ;;
+    save)   epp=$(conf_get bat_epp 240) ;;
+    *)      epp=$(conf_get ac_epp 0) ;;
+  esac
+  if "$AMD_CPU_PM" epp "$epp" >/dev/null 2>&1; then
+    if [ "$prof" = normal ]; then
+      rm -f "$STATE_DIR/cpu_epp.profile"
+    else
+      printf '%s\n' "$prof" > "$STATE_DIR/cpu_epp.profile"
+    fi
+    say "cpu-pm: CPPC EPP=$epp (profile=$prof)"
+  fi
+}
+
+cpu_epp_restore() {
+  [ -f "$STATE_DIR/cpu_epp.profile" ] || return 0
+  rm -f "$STATE_DIR/cpu_epp.profile"
+  [ -x "$AMD_CPU_PM" ] || return 0
+  epp=$(conf_get ac_epp 0)
+  "$AMD_CPU_PM" epp "$epp" >/dev/null 2>&1 && say "cpu-pm: restored CPPC EPP=$epp" || true
+}
+
 # ---- State transitions ----
+applied_save_any() {
+  [ -f "$STATE_DIR/saved.hz" ] || [ -f "$STATE_DIR/deferred.pids" ] || [ -f "$STATE_DIR/awdl.down" ] \
+    || [ -f "$STATE_DIR/gpu_smu.profile" ] || [ -f "$STATE_DIR/saved.vbl_staged" ] \
+    || [ -f "$STATE_DIR/cpu_epp.profile" ]
+}
+
 applied_any() {
-  [ -f "$STATE_DIR/saved.hz" ] || [ -f "$STATE_DIR/deferred.pids" ] || [ -f "$STATE_DIR/awdl.down" ]
+  applied_save_any || [ -f "$STATE_DIR/saved.gpu_cg" ] || [ -f "$STATE_DIR/cpu_cc6.on" ]
 }
 
 apply_save() {
+  acquire_lock || return 0
+  gpu_cg_apply
+  gpu_smu_apply save
+  cpu_cc6_apply
+  cpu_epp_apply save
+  vbl_apply
   rate_apply
   defer_apply
   awdl_apply
   set_state save
+  release_lock
 }
 
-restore_all() {
+apply_dark() {
+  acquire_lock || return 0
+  gpu_cg_apply
+  gpu_smu_apply dark
+  cpu_cc6_apply
+  cpu_epp_apply dark
+  vbl_apply
+  src=$(power_source)
+  lpm=$(lpm_state)
+  if [ "$src" = battery ] || [ "$lpm" = 1 ]; then
+    defer_apply
+    awdl_apply
+  fi
+  set_state dark
+  release_lock
+}
+
+restore_normal() {
+  acquire_lock || return 0
+  gpu_smu_restore
+  cpu_epp_restore
+  vbl_restore
   rate_restore
   defer_restore
   awdl_restore
   audiomxd_resume
   set_state normal
+  release_lock
 }
 
-want_save() {
+restore_all() {
+  acquire_lock || return 0
+  gpu_smu_restore
+  cpu_epp_restore
+  cpu_cc6_restore
+  vbl_restore
+  rate_restore
+  defer_restore
+  awdl_restore
+  audiomxd_resume
+  gpu_cg_restore
+  set_state normal
+  release_lock
+}
+
+want_mode() {
   [ -e "$STATE_DIR/off" ] && { echo off; return 0; }
+  if [ "$(conf_get dark_smu 1)" = 1 ] && [ "$(display_status)" = 0 ]; then
+    echo dark
+    return 0
+  fi
   src=$(power_source)
   lpm=$(lpm_state)
   if [ "$src" = battery ] || [ "$lpm" = 1 ]; then
@@ -291,41 +616,72 @@ want_save() {
   fi
 }
 
+wait_min_up() {
+  up=$(uptime_s)
+  if [ "$up" -lt "$MIN_UP" ]; then
+    sleep $((MIN_UP - up))
+  fi
+}
+
 evaluate() {
   # $1 = wait | nowait
-  w=$(want_save)
+  w=$(want_mode)
+  prev=$(cur_state)
   case "$w" in
     off)
-      if applied_any || [ "$(cur_state)" != normal ]; then
+      if applied_any || [ "$prev" != normal ]; then
         restore_all
         say "kill switch ($STATE_DIR/off): all actions restored and saver disarmed"
       fi
       ;;
     normal)
-      if applied_any || [ "$(cur_state)" != normal ]; then
-        restore_all
-        say "normal mode (AC, LPM=0): restored all actions"
+      if applied_save_any || [ "$prev" != normal ]; then
+        restore_normal
+        say "normal mode (AC, LPM=0, display=1): restored full clocks & normal policy"
+      fi
+      if [ "$(conf_get gpu_cg 1)" = 1 ] && [ ! -f "$STATE_DIR/saved.gpu_cg" ]; then
+        [ "$1" = wait ] && wait_min_up
+        [ "$(want_mode)" != off ] && acquire_lock && { gpu_cg_apply; release_lock; }
+      fi
+      if [ "$(conf_get cpu_cc6 1)" = 1 ] && [ ! -f "$STATE_DIR/cpu_cc6.on" ]; then
+        [ "$1" = wait ] && wait_min_up
+        [ "$(want_mode)" != off ] && acquire_lock && { cpu_cc6_apply; release_lock; }
       fi
       ;;
     save)
-      if [ "$(cur_state)" = save ]; then
-        # Re-apply defer & rate in case a user just logged in or a new background daemon spawned
-        rate_apply
-        defer_apply
-        awdl_apply
+      if [ "$prev" = save ]; then
+        apply_save
         return 0
       fi
-      if [ "$1" = wait ]; then
+      # Immediate transition when waking from dark -> save; debounce only from normal -> save
+      if [ "$1" = wait ] && [ "$prev" != dark ]; then
         up=$(uptime_s)
         hold="$DEBOUNCE"
         if [ "$up" -lt "$MIN_UP" ] && [ $((MIN_UP - up)) -gt "$hold" ]; then
           hold=$((MIN_UP - up))
         fi
         sleep "$hold"
-        [ "$(want_save)" = save ] || return 0
+        [ "$(want_mode)" = save ] || return 0
       fi
       apply_save
-      say "save mode active (source=$(power_source) lpm=$(lpm_state))"
+      say "save mode active (source=$(power_source) lpm=$(lpm_state) display=$(display_status))"
+      ;;
+    dark)
+      if [ "$prev" = dark ]; then
+        apply_dark
+        return 0
+      fi
+      if [ "$1" = wait ]; then
+        up=$(uptime_s)
+        hold="$DARK_DEBOUNCE"
+        if [ "$up" -lt "$MIN_UP" ] && [ $((MIN_UP - up)) -gt "$hold" ]; then
+          hold=$((MIN_UP - up))
+        fi
+        sleep "$hold"
+        [ "$(want_mode)" = dark ] || return 0
+      fi
+      apply_dark
+      say "dark mode active (source=$(power_source) lpm=$(lpm_state) display=0)"
       ;;
     *) : ;;
   esac
@@ -339,6 +695,7 @@ cleanup() {
     rmdir "$notify_dir" 2>/dev/null || true
   fi
   audiomxd_resume
+  release_lock
   return 0
 }
 
@@ -348,8 +705,16 @@ chmod 700 "$STATE_DIR" 2>/dev/null || true
 case "${1:-}" in
   '') ;;
   --status)
-    echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
-    echo "conf: rate=$(conf_get rate 1) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1)"
+    echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
+    echo "conf: rate=$(conf_get rate 1) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1)"
+    echo "smu_targets: save=$(conf_get bat_gfx_mhz 800)/$(conf_get bat_fclk_mhz 800)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 800)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
+    [ -f "$STATE_DIR/saved.gpu_cg" ] && echo "gpu_cg_active=1 (orig=$(cat "$STATE_DIR/saved.gpu_cg") cur=$(phx_read_reg 0xec48 2>/dev/null || echo ?))"
+    [ -f "$STATE_DIR/gpu_smu.profile" ] && echo "gpu_smu_profile=$(cat "$STATE_DIR/gpu_smu.profile")"
+    [ -f "$STATE_DIR/saved.vbl_staged" ] && echo "vbl_staged_orig=$(cat "$STATE_DIR/saved.vbl_staged") cur=$(sysctl -n debug.phxfb_vbl_staged 2>/dev/null || echo ?)"
+    if [ -x "$AMD_CPU_PM" ]; then
+      _cpu_st=$("$AMD_CPU_PM" status 2>/dev/null || true)
+      [ -n "$_cpu_st" ] && echo "amd_cpu_pm: $_cpu_st" || echo "amd_cpu_pm: kext not loaded"
+    fi
     [ -f "$STATE_DIR/saved.hz" ] && echo "saved_hz=$(cat "$STATE_DIR/saved.hz")"
     [ -f "$STATE_DIR/awdl.down" ] && echo "awdl_down=1"
     if [ -f "$STATE_DIR/deferred.pids" ]; then
@@ -391,11 +756,11 @@ fi
 
 ensure_default_defer_list
 start_lw_guard_if_needed
-say "started (pid $$): watching $SRC_NOTE and $LPM_NOTE"
+say "started (pid $$): watching $SRC_NOTE, $LPM_NOTE, and $DISP_NOTE"
 
 notify_dir=$(mktemp -d "${TMPDIR:-/tmp}/redmibook-saver.XXXXXXXX") || exit 1
 mkfifo "$notify_dir/events" || exit 1
-notifyutil -w "$SRC_NOTE" -w "$LPM_NOTE" </dev/null > "$notify_dir/events" &
+notifyutil -w "$SRC_NOTE" -w "$LPM_NOTE" -w "$DISP_NOTE" </dev/null > "$notify_dir/events" &
 notify_pid=$!
 exec 3< "$notify_dir/events"
 rm -f "$notify_dir/events" && rmdir "$notify_dir" && notify_dir=""

@@ -87,9 +87,20 @@ else
 fi
 
 section "Kexts & Hardware Power States (GPU / EC / NVMe / Touchpad / USB / Wi-Fi)"
-kmutil showloaded --list-only 2>/dev/null | grep -Ei 'ECEnabler|SMCBattery|PhxBringup|PhxAccel|NVMeFix|VoodooI2C|VoodooGPIO|AirportItlwm|itlwm|XHCILagFix|ForgedInvariant|AppleALC|Realtek' || true
+kmutil showloaded --list-only 2>/dev/null | grep -Ei 'ECEnabler|SMCBattery|PhxBringup|PhxAccel|NVMeFix|VoodooI2C|VoodooGPIO|AirportItlwm|itlwm|XHCILagFix|ForgedInvariant|AppleALC|Realtek|AMDRyzen|SMCAMDProcessor' || true
 echo "-- PhxBringup properties --"
 ioreg -r -c PhxBringup -d 1 2>/dev/null | grep -E '"(phx-build|phx-debug|phx-fb-size|phx-topology-cu|IOPowerManagement)"' || echo "PhxBringup not loaded"
+if [[ "$EUID" -eq 0 && -x /Users/Shared/gpu/phxctl/phxctl ]]; then
+  echo "-- Radeon 780M SMU / GC 11.0.1 Clock Gating / Tctl --"
+  /Users/Shared/gpu/phxctl/phxctl smu 0x17 0 2>/dev/null | tail -n 1 || true
+  /Users/Shared/gpu/phxctl/phxctl smu 0x18 0 2>/dev/null | tail -n 1 || true
+  /Users/Shared/gpu/phxctl/phxctl regs 0x16600 0xec48 0xee6b 2>/dev/null || true
+  sysctl debug.phxfb_vbl_staged debug.phx_hang_kills 2>/dev/null || true
+fi
+if [[ -x /usr/local/libexec/redmibook-amd-cpu-pm ]]; then
+  echo "-- AMDRyzenCPUPowerManagement (CC6 / CPPC / Package Power) --"
+  /usr/local/libexec/redmibook-amd-cpu-pm status 2>/dev/null || echo "AMDRyzenCPUPowerManagement not loaded"
+fi
 echo "-- NVMeFix / APST --"
 ioreg -r -c IONVMeController -d 2 2>/dev/null | grep -Ei 'APST|Autonomous|Power State|CurrentPowerState|Model' | head -n 20 || true
 echo "-- USB Controllers (XHC0/1/3/4) Power States --"
