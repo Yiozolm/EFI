@@ -11,7 +11,7 @@ install-time cuts, to be undone one at a time after the install:
   XHC1/XHC4 are left out: with all internal ports visible, recovery stalled on
   `busy timeout[1], (240s): 'IOUSBHostDevice'`. The full map is kept in `Tools/usbmap/UTBMap-full-Info.plist`.
   Add port 5 back first (Bluetooth) and see whether the stall returns.
-- **ECEnabler re-enabled (2026-12-29)** — moved ahead of `SMCBatteryManager.kext` and re-enabled now that the old boot stall was traced to AMD xHCI interrupts (`XHCILagFix.kext`). Runtime debug flags (`phxdebug=1`, `-v`, `debug=0x100`, `keepsyms=1`, `msgbuf=1048576`) and OpenCore file logging (`AppleDebug`, `Target=67`) were also cleared for lower idle overhead.
+- **ECEnabler re-enabled (2026-12-29)** — moved ahead of `SMCBatteryManager.kext` and re-enabled now that the old boot stall was traced to AMD xHCI interrupts (`XHCILagFix.kext`). Runtime debug flags (`-v`, `debug=0x100`, `keepsyms=1`, `msgbuf=1048576`) and OpenCore file logging (`AppleDebug`, `Target=67`) were cleared for lower idle overhead (`phxdebug=1` MUST stay enabled because `PhxBringup.kext` gates `phxctl`/`mesboot` GPU bring-up & SMU power control on it).
 - **iGPU `device-id` spoof removed** — same reason. nullarc 0.4.0 matches `1002:15BF` itself.
 
 **Power & battery optimization (`Tools/power/`, added 2026-12-29):** see [`Tools/power/README.md`](Tools/power/README.md) (or [`Tools/power/AGENT-RUNBOOK.md`](Tools/power/AGENT-RUNBOOK.md) for an agent-executable step-by-step runbook).

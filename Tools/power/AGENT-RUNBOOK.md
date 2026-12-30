@@ -92,10 +92,14 @@
    kadd.insert(smc_idx, ec)
 
    # 2. Trim runtime debug flags from boot-args while keeping all functional flags
+   # IMPORTANT: NEVER drop phxdebug=1 on nullarc! PhxBringup.kext gates all phxctl/mesboot/bringup5.sh
+   # GPU bring-up and SMU power-control RPCs on phxdebug=1 (returns 0xe00002c7 without it, causing M2 fallback).
    nv = cfg["NVRAM"]["Add"]["7C436110-AB2A-4BBB-A880-FE41995C9F82"]
-   drop_exact = {"-v", "keepsyms=1", "debug=0x100", "phxdebug=1"}
+   drop_exact = {"-v", "keepsyms=1", "debug=0x100"}
    tokens = nv.get("boot-args", "").split()
    kept = [t for t in tokens if t not in drop_exact and not t.startswith("msgbuf=")]
+   if "phxdebug=1" not in kept:
+       kept.append("phxdebug=1")
    nv["boot-args"] = " ".join(kept)
 
    # 3. Disable OpenCore debug file logging
@@ -142,7 +146,7 @@ Inspect the saved `~/Documents/power-audit-*.log` and record these **Baseline** 
 - `Computed battery power`: `___ W`
 - `ExternalConnected` while unplugged: `No` (expected) or `Yes` (**BUG: ACPI `\_SB.ACAD._PSR` needs `SSDT-ADP1`**)
 - `kmutil showloaded`: confirm `ECEnabler` and `SMCBatteryManager` are both loaded
-- `PhxBringup`: confirm `phx-debug` is `0`
+- `PhxBringup`: confirm `phx-debug` is `Yes` (required for `nullarc` `phxctl`/`mesboot` bring-up & SMU power control)
 - Wallpaper status: `DYNAMIC/AERIAL` vs `static`
 - `NVMeFix` APST enabled?
 - `top -o idlew` top 5 wakeup processes & total idle wakeups
