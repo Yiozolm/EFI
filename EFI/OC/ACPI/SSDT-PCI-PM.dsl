@@ -11,8 +11,11 @@
  *      intentionally left active on Darwin so RealtekCardReader.kext v0.9.8 +
  *      RealtekCardReaderFriend.kext v1.0.5 bind with ACPI PM and idle ASPM/LTR/L1SS.
  *
+ *      Note: \_SB.PCI0.GP17.XHC1 (AMD xHCI 1022:15ba, built-in Xiaomi USB 2.0 UVC
+ *      Webcam 2B7E:C687 on HS01) is intentionally left active on Darwin with UTBMap
+ *      1-port map + dual-mode XHCILagFix 0.2.0.
+ *
  *   2. OEM SSDT-21/22 defines _STA, NO OEM _DSM anywhere -> Darwin-only _DSM (#disabled):
- *      - \_SB.PCI0.GP17.XHC1 : Unused 0-port USB controller (1022:15ba; stops AppleUSBXHCIPCI 100% ON)
  *      - \_SB.PCI0.GP19.XHC4 : Unused 0-port USB controller (1022:15c1; stops AppleUSBXHCIPCI 100% ON)
  *      - \_SB.PCI0.GP17.HDAU : AMD HDMI/DP Audio (1002:1640, no audio driver)
  *      - \_SB.PCI0.GP17.ACP  : AMD Audio CoProcessor DSP (1022:15e2, unused on macOS)
@@ -25,7 +28,6 @@
 DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
 {
     External (_SB_.PCI0.GP17.MP2C, DeviceObj)
-    External (_SB_.PCI0.GP17.XHC1, DeviceObj)
     External (_SB_.PCI0.GP19.XHC4, DeviceObj)
     External (_SB_.PCI0.GP17.HDAU, DeviceObj)
     External (_SB_.PCI0.GP17.ACP, DeviceObj)
@@ -98,14 +100,6 @@ DefinitionBlock ("", "SSDT", 2, "RMBP15", "PCIPM", 0x00003000)
             Return (0x0F)
         }
 
-        Method (_DSM, 4, NotSerialized)
-        {
-            Return (\XPMD (Arg0, Arg2))
-        }
-    }
-
-    Scope (\_SB.PCI0.GP17.XHC1)
-    {
         Method (_DSM, 4, NotSerialized)
         {
             Return (\XPMD (Arg0, Arg2))

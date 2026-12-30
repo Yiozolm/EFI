@@ -13,6 +13,7 @@
 Tools/*.dmg
 Tools/*.exe
 Tools/UTBMap.kext/
+Tools/xhcilagfix/build/
 
 # Python
 __pycache__/

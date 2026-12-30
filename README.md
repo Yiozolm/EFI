@@ -31,15 +31,15 @@ Originally adapted from `firebat-u6c-hackintosh-efi` (Ryzen 7 H 255 / Radeon 780
 | **iGPU** | Radeon 780M (`1002:15BF`, 512 MB UMA) | ⚠️ Metal 3 GPU-composited desktop via `nullarc` (`redmibook-15bf`, `PhxBringup` build 41: GC 11.0.1 CGPG, refcounted GFXOFF, IH v6.0 MSI fence IRQs, async BO retire, batched GPUVM `PTE_FRAG`). No VCN hardware video decode/encode or external display output yet. |
 | **Display** | 15.6" 3200×2000 120 Hz | ✅ Working — native `3200x2000@32`, backlight PWM + Fn keys (`BrightnessKeys`), hardware DRR (48–120 Hz) and demand-driven VBL via `PhxAMDFB`. |
 | **Wi-Fi** | Intel AX210 (`8086:2725`, swapped from stock MT7922) | ✅ Working — native `Wi-Fi` (`en0`) via `AirportItlwm-Tahoe` 2.0.0 (`-itlwmhe -itlwmbf`, 802.11ax HE/BF enabled) + `IOSkywalkFamily`/`IO80211FamilyLegacy` + OCLP-CustoMac 3.0.3 *Modern Wi-Fi* root patch; PCIe ASPM L1 enabled. (`itlwm` 2.3.0 + `NullEthernet`/`SSDT-RMNE` archived in `Tools/backup/` as offline fallback.) |
-| **Bluetooth** | Intel AX210 (`8087:0032`, `GP17.XHC0` port 5) | ✅ Working — USB transport via `XHCILagFix` 0.1.0 + `IntelBluetoothFirmware` / `IntelBTPatcher` 2.5.3 + `BlueToolFixup` 2.7.6 (Tahoe hotfix). |
+| **Bluetooth** | Intel AX210 (`8087:0032`, `GP17.XHC0` port 5) | ✅ Working — USB transport via `XHCILagFix` 0.2.0 + `IntelBluetoothFirmware` / `IntelBTPatcher` 2.5.3 + `BlueToolFixup` 2.7.6 (Tahoe hotfix). |
 | **NVMe SSD** | KIOXIA BG5 `KBG50ZNV512G` (`1E0F:000C`) | ✅ Working — `NVMeFix` 1.1.4 + PCIe ASPM L1. |
 | **Touchpad** | ELAN2310 I2C (`I2CA.TPD0`, `AMDI0010`) | ⚠️ Working in **polling mode** — `VoodooI2C` 2.9.1 + `VoodooI2CHID` with `SSDT-XOSI` + `SSDT-TPD0` (`TPD0 _CRS→XCRS`). `VoodooGPIO` stays off because `VoodooGPIOAMD` hangs at boot on Phoenix. |
 | **Keyboard** | PS/2 `FUJ7401` (`KBC0`) | ✅ Working — `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8. |
-| **USB Ports** | 1× USB-A + 2× USB-C (`GP17.XHC0` / `GP19.XHC3`) | ✅ Mapped via `USBToolBox` 1.2.0 + `UTBMap` + `XHCILagFix` 0.1.0. ⚠️ Isochronous USB devices (USB audio, webcams) do not work under `XHCILagFix`; no USB-C video out yet. |
+| **USB Ports** | 1× USB-A + 2× USB-C (`GP17.XHC0` / `GP19.XHC3`) + internal `GP17.XHC1` | ✅ Mapped via `USBToolBox` 1.2.0 + `UTBMap` + dual-mode `XHCILagFix` 0.2.0 (Isochronous Ring 0 scavenge by default, `-xhciisoring2` demand-gated Ring 2 fallback). No USB-C video out yet. |
 | **Battery** | `EC0` + `BATT` (`\_SB.PCI0.LPC0`) | ✅ Working — `ECEnabler` 1.0.6 + `SMCBatteryManager` 1.3.9 + `Tools/power/` battery saver daemon. |
 | **Audio (Onboard)** | Senary SN6140 / CX8070 (`14F1:1F86` @ `1022:15E3`) | ✅ Working (built-in speakers + 3.5mm headphone jack) — `SimpleHDA` 1.0.3 (native `AppleHDA` + embedded `AppleALC`, `shdaid=21`, zero SSV/AuxKC patches). Internal DMIC (`GP17.ACP`) is unsupported on macOS. |
-| **Webcam** | Xiaomi `2B7E:C687` (`GP17.XHC1` port 1) | ❌ Disabled (`SSDT-USB-Reset` / `SSDT-PCI-PM`) to avoid a 60 s boot hang. |
-| **Card Reader** | Realtek RTS525A (`GPP7.DEV0`) | ❌ Disabled on Darwin (`SSDT-PCI-PM`); `RealtekCardReader` stops at Sonoma. |
+| **Webcam** | Xiaomi `2B7E:C687` (`GP17.XHC1` port 1) | ✅ Working — re-enabled via `UTBMap` + `XHCILagFix` 0.2.0 (`123 ms` enumeration, no 60 s boot hang; 720p/1080p MJPEG UVC isochronous verified in QuickTime). Note: Photo Booth preview is separately blocked by CoreImage Metal `MTLTextureUsageShaderWrite` on `nullarc`. |
+| **Card Reader** | Realtek RTS525A (`GPP7.DEV0`) | ✅ Recognized — `RealtekCardReader` 0.9.8 + `RealtekCardReaderFriend` 1.0.5 (`GPP7.DEV0` active in `SSDT-PCI-PM`, native Built in SD Card Reader). |
 | **Fingerprint** | FPC `10A5:9201` (`GP17.XHC0` port 3) | ❌ Unsupported on macOS (excluded from `UTBMap`). |
 | **Sleep / Lid** | Display sleep / S4 | ⚠️ Display sleep/wake works (drops to 48 Hz DRR, 2 Hz VBL & GFXOFF); full system/lid sleep and S4 hibernation are not yet supported by `nullarc`. |
 | **USB4 / TB** | — | ➖ Not present on this model (`NHI0`/`NHI1` exist in DSDT only, no PCI device). |
@@ -92,7 +92,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 | `SSDT-XOSI.aml` + `_OSI → XOSI` | Answers Windows 2001–2015 strings on Darwin only so DSDT exposes `\_SB.GPIO`, `I2CA`, and `TPD0` (passes `_OSI` through to Windows) |
 | `SSDT-TPD0.aml` + `TPD0 _CRS → XCRS` | Returns I2C-only `_CRS` for ELAN2310 touchpad on macOS (enables polling without `GpioInt` panic) |
 | `SSDT-USBX.aml` | USB power properties (5100 mA supply / 3000 mA per-port, Apple `_DSM` UUID guarded) |
-| `SSDT-PCI-PM.aml` | Darwin-only (`_OSI("Darwin")`) disable of unused/orphan PCIe devices (`GP17.MP2C`, `GP17.XHC1`, `GP19.XHC4`, `GP17.HDAU`, `GP17.ACP`) with Apple `_DSM` UUID check (`GPP7.DEV0` active for `RealtekCardReader`) |
+| `SSDT-PCI-PM.aml` | Darwin-only (`_OSI("Darwin")`) disable of unused/orphan PCIe devices (`GP17.MP2C`, `GP19.XHC4`, `GP17.HDAU`, `GP17.ACP`) with Apple `_DSM` UUID check (`GPP7.DEV0` active for `RealtekCardReader`, `GP17.XHC1` active for built-in webcam) |
 | `SSDT-ALS0.aml` | Ambient light sensor stub |
 
 ### Enabled Kexts (`EFI/OC/Kexts/`)
@@ -101,7 +101,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 - **Audio**: `SimpleHDA` 1.0.3 (`MinKernel 25.0.0`, loads right after `Lilu`; restores native `AppleHDA` + embedded `AppleALC` for `1022:15E3` + `14F1:1F86` via `shdaid=21`)
 - **Graphics**: `PhxBringup` build 41 (`MinKernel 25.0.0`), `BrightnessKeys` 1.0.4
 - **Wi-Fi & Bluetooth**: `IOSkywalkFamily` (Ventura, paired with `Kernel/Block` exclude on system `IOSkywalkFamily`), `IO80211FamilyLegacy`, `AirportItlwm` 2.0.0 (`MinKernel 25.0.0`, `MaxKernel 25.99.99`), `IntelBluetoothFirmware` 2.5.3, `IntelBTPatcher` 2.5.3, `BlueToolFixup` 2.7.6 (Tahoe hotfix)
-- **USB & Input**: `XHCILagFix` 0.1.0, `USBToolBox` 1.2.0, `UTBMap` 1.1, `VoodooI2C` 2.9.1 (`VoodooI2CServices`, `VoodooInput` 1.1.7, `VoodooI2CHID` with AMD GPIO pin 8 gate; `VoodooGPIO` disabled), `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8
+- **USB & Input**: `XHCILagFix` 0.2.0 (dual-mode isochronous fix, source in `Tools/xhcilagfix/`), `USBToolBox` 1.2.0, `UTBMap` 1.1, `VoodooI2C` 2.9.1 (`VoodooI2CServices`, `VoodooInput` 1.1.7, `VoodooI2CHID` with AMD GPIO pin 8 gate; `VoodooGPIO` disabled), `VoodooPS2Controller` / `VoodooPS2Keyboard` 2.3.8
 - **Battery, Storage & Card Reader**: `ECEnabler` 1.0.6 (loaded before `SMCBatteryManager` 1.3.9), `NVMeFix` 1.1.4, `RealtekCardReader` 0.9.8, `RealtekCardReaderFriend` 1.0.5
 
 ### Key Boot & Device Settings (`EFI/OC/config.plist`)
@@ -123,9 +123,10 @@ Mapped on this machine with USBToolBox 0.2 (raw scan in `Tools/usb.json`; full u
 | `GP17.XHC0` | `HS01` (1) + `SS01` (6) | Type-C | USB-C port |
 | `GP17.XHC0` | `HS02` (2) + `SS02` (7) | USB 3 Type-A | USB-A port |
 | `GP17.XHC0` | `HS04` (5) | Internal | Intel AX210 Bluetooth (`8087:0032`) |
+| `GP17.XHC1` | `HS01` (1) | Internal | Xiaomi USB 2.0 Webcam (`2B7E:C687`) |
 | `GP19.XHC3` | `HS01` (1) + `SS01` (2) | Type-C | USB-C port |
 
-Excluded ports: `GP17.XHC0` port 3 (FPC fingerprint reader, unsupported), `GP17.XHC1` (webcam controller, disabled), `GP19.XHC4` (unused 0-port controller, disabled).
+Excluded ports: `GP17.XHC0` port 3 (FPC fingerprint reader, unsupported), `GP19.XHC4` (unused 0-port controller, disabled).
 
 ---
 
@@ -173,7 +174,7 @@ Metal 3 acceleration on the Radeon 780M (`1002:15BF`) requires upstream [luuumi-
 
 - **Wi-Fi (`AirportItlwm-Tahoe` 2.0.0)**: The kernel side (`IOSkywalkFamily`, `IO80211FamilyLegacy`, `AirportItlwm`, and the `IOSkywalkFamily` block) is preconfigured in `EFI/OC/config.plist`. To complete the user-space side, run [OCLP-CustoMac](https://github.com/kgp-macPro/OCLP-CustoMac/releases) 3.0.3 → Root Patch → **Modern Wi-Fi only** (leave Modern Audio unchecked). Because this patches the system snapshot, re-run it after every macOS update.
 - **Fallback (`itlwm` + HeliPort)**: `itlwm.kext` 2.3.0, `NullEthernet.kext`, and `SSDT-RMNE.{aml,dsl}` are archived in `Tools/backup/` (never enable both `itlwm` and `AirportItlwm`). Run `python3 Tools/apply-airportitlwm-tahoe.py --revert <EFI/OC>` to restore them and switch back to `itlwm` + HeliPort 1.5.0, and revert the root patch in OCLP-CustoMac. Never commit Wi-Fi credentials into `itlwm.kext`'s `WiFiConfig`; if you add a temporary entry on an installer USB, clean your internal ESP afterwards with `sudo bash Tools/wifi-remove-hardcoded.sh`.
-- **USB & Bluetooth (`XHCILagFix` 0.1.0)**: AMD Phoenix xHCI controllers route transfer events to interrupters whose notifications stall on macOS; `XHCILagFix` redirects them to Interrupter 0 so USB drives and AX210 Bluetooth enumerate in sub-second time and load firmware cleanly. If Bluetooth ever needs a firmware re-load without rebooting, run `sudo bash Tools/bt-reprobe/run.sh`.
+- **USB, Bluetooth & Isochronous Webcam/Audio (`XHCILagFix` 0.2.0)**: AMD Phoenix xHCI controllers route transfer events to interrupters whose notifications stall on macOS under single-vector MSI; `XHCILagFix` 0.2.0 (built from `Tools/xhcilagfix/`) redirects transfer events to Interrupter 0 and adds zero-polling Isochronous completion scavenging (`scavengeRequests()` + `ml_cpu_int_event_time()` ISR timestamps) by default, with a demand-gated Ring 2 polling fallback (`-xhciisoring2`, optional `xhciisopoll=<us>`). USB drives, AX210 Bluetooth, and the built-in Xiaomi UVC webcam (`GP17.XHC1`) all enumerate in milliseconds and stream cleanly with 0 Hz idle wakeups. If Bluetooth ever needs a firmware re-load without rebooting, run `sudo bash Tools/bt-reprobe/run.sh`.
 
 ### 3. Power & Battery Optimization (`Tools/power/`)
 
@@ -219,7 +220,7 @@ Always keep a known-good backup EFI on a USB stick before updating your internal
 - `-phxfboff` — skip `PhxAMDFB` (stay on firmware framebuffer)
 - `-amdoff` — disable `AMDRyzenCPUPowerManagement.kext`
 - `-amdnoidle` — disable AMD CC6 idle loop while keeping telemetry
-- `-xhcilagfixoff` — disable `XHCILagFix.kext`
+- `-xhcilagfixoff` — disable `XHCILagFix.kext` (`-xhciisoring2` switches Isochronous handling to demand-gated Ring 2 polling with `xhciisopoll=<us>`; `-xhciisofixoff` keeps non-iso Ring 0 only)
 - `-shdaoff` — disable `SimpleHDA.kext` (`-shdavd` switches to built-in VoodooHDA fallback)
 - `-v keepsyms=1 debug=0x100` — re-enable verbose boot and panic diagnostics
 
@@ -232,7 +233,8 @@ Always keep a known-good backup EFI on a USB stick before updating your internal
 | [`Tools/power/`](Tools/power/README.md) | Battery audit, macOS power tuning (`--apply`/`--rollback`), zero-polling battery saver daemon, `amd-cpu-pm`, `panel-rate`, knob bisect harness, and eDP DSC 120 Hz test script |
 | [`Tools/git/`](Tools/git/setup.sh) | SMBIOS git clean/smudge filter, pre-commit leak blocker, and tree sanitizer |
 | [`Tools/apply-airportitlwm-tahoe.py`](Tools/apply-airportitlwm-tahoe.py) | Switches EFI between `AirportItlwm-Tahoe` and `itlwm` (`--revert`, restores from `Tools/backup/`) |
-| `Tools/backup/` | Offline fallback Wi-Fi bundle (`itlwm.kext` 2.3.0, `NullEthernet.kext`, `SSDT-RMNE.{aml,dsl}`) kept out of `EFI/` |
+| `Tools/backup/` | Offline fallback bundles (`itlwm.kext` 2.3.0, `NullEthernet.kext`, `SSDT-RMNE.{aml,dsl}`, original `XHCILagFix-0.1.0.kext`) kept out of `EFI/` |
+| [`Tools/xhcilagfix/`](Tools/xhcilagfix/README.md) | Dual-mode `XHCILagFix` 0.2.0 source, build script, userspace unit tests, and Tahoe kernel-collection offline validator |
 | [`Tools/bt-reprobe/`](Tools/bt-reprobe/run.sh) | Re-enumerates AX210 Bluetooth (`8087:0032`) and captures firmware logs without rebooting |
 | [`Tools/wifi-remove-hardcoded.sh`](Tools/wifi-remove-hardcoded.sh) | Strips hardcoded `WiFiConfig` credentials from `itlwm.kext` on the internal ESP |
 | [`Tools/restore-release-ibt.sh`](Tools/restore-release-ibt.sh) | Restores RELEASE `IntelBluetoothFirmware` / `IntelBTPatcher` builds onto the ESP |

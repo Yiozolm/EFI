@@ -24,7 +24,7 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>Redundant with SSDT-PCI-PM.aml (GP17.XHC1 already #disabled); kept disabled as fallback if XHC1 is re-enabled</string>
+				<string>Redundant with USBToolBox/UTBMap (automatically removes XHC1 ACPI RHUB); kept disabled as fallback</string>
 				<key>Enabled</key>
 				<false/>
 				<key>Path</key>
@@ -64,7 +64,7 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>OEM-audited Darwin disable: MP2C (_STA+_DSM) and XHC1/XHC4/HDAU/ACP (_DSM); GPP7.DEV0 active for RealtekCardReader</string>
+				<string>OEM-audited Darwin disable: MP2C (_STA+_DSM) and XHC4/HDAU/ACP (_DSM); GPP7.DEV0 (SD) and GP17.XHC1 (webcam) active</string>
 				<key>Enabled</key>
 				<true/>
 				<key>Path</key>
@@ -410,7 +410,7 @@
 				<key>BundlePath</key>
 				<string>XHCILagFix.kext</string>
 				<key>Comment</key>
-				<string>XHCILagFix 0.1.0 (hbyonly1) - route AMD xHCI transfer events to Interrupter 0; after Lilu. Off: -xhcilagfixoff</string>
+				<string>XHCILagFix 0.2.0 (dual-mode iso fix) - Ring 0 + Iso Scavenge (default), Ring 2 Iso Poll (-xhciisoring2), non-iso only (-xhciisofixoff). Off: -xhcilagfixoff</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
@@ -806,7 +806,7 @@
 				<key>BundlePath</key>
 				<string>UTBMap.kext</string>
 				<key>Comment</key>
-				<string>USB map for RedmiBook Pro 15 2023 (XHC0/XHC3 only; XHC1/XHC4 disabled by SSDT-PCI-PM)</string>
+				<string>USB map for RedmiBook Pro 15 2023 (XHC0 5-port, XHC1 HS01 webcam, XHC3 2-port; XHC4 disabled by SSDT-PCI-PM)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
