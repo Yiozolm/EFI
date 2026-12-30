@@ -14,11 +14,9 @@ install-time cuts, to be undone one at a time after the install:
 - **ECEnabler re-enabled (2026-12-29)** — moved ahead of `SMCBatteryManager.kext` and re-enabled now that the old boot stall was traced to AMD xHCI interrupts (`XHCILagFix.kext`). Runtime debug flags (`-v`, `debug=0x100`, `keepsyms=1`, `msgbuf=1048576`) and OpenCore file logging (`AppleDebug`, `Target=67`) were cleared for lower idle overhead (`phxdebug=1` MUST stay enabled because `PhxBringup.kext` gates `phxctl`/`mesboot` GPU bring-up & SMU power control on it).
 - **iGPU `device-id` spoof removed** — same reason. nullarc 0.4.0 matches `1002:15BF` itself.
 
-**Power & battery optimization (`Tools/power/`, added 2026-12-29):** see [`Tools/power/README.md`](Tools/power/README.md) (or [`Tools/power/AGENT-RUNBOOK.md`](Tools/power/AGENT-RUNBOOK.md) for an agent-executable step-by-step runbook).
-Run `sudo bash Tools/power/power-audit.sh` on battery to measure live watts, wakeups and daemon loops, and
-`sudo bash Tools/power/tune-macos-power.sh --apply` (fully reversible via `--rollback`) to enable battery-mode `pmset`
-defaults, static 3200×2000 wallpaper (eliminates software 4K Aerial video decode on nullarc), quiet telemetry/Siri,
-and an event-driven zero-polling battery saver daemon (`120 Hz → 60 Hz` on battery + `taskpolicy -b` background throttling).
+**Power & battery optimization (`Tools/power/`, added 2026-12-29, updated 2026-12-30):** see [`Tools/power/README.md`](Tools/power/README.md) (or [`Tools/power/AGENT-RUNBOOK.md`](Tools/power/AGENT-RUNBOOK.md) for an agent-executable step-by-step runbook).
+In EFI: `SSDT-PCI-PM.aml` disables unused/orphan PCIe endpoints on Darwin (`GPP7.DEV0`, `GP17.MP2C`, `GP17.XHC1`, `GP19.XHC4`, `GP17.HDAU`, `GP17.ACP`), and `AMDRyzenCPUPowerManagement.kext` + `SMCAMDProcessor.kext` 3.52.1 enable AMD Zen 4 Phoenix CC6 deep idle, CPPC/EPP control, and package power/temperature telemetry.
+In macOS: run `sudo bash Tools/power/power-audit.sh` on battery to measure live watts, GPU SMU/CG registers, CPU CC6/EPP telemetry, wakeups and daemon loops, and `sudo bash Tools/power/tune-macos-power.sh --apply` (fully reversible via `--rollback`) to enable battery-mode `pmset` defaults, static 3200×2000 wallpaper (eliminates software 4K Aerial video decode on nullarc), quiet telemetry/Siri, and an event-driven zero-polling battery saver daemon (GC 11.0.1 MGCG+FGCG clock gating, SMU 13.0.4 tri-clock soft caps for Save/Dark/AC modes, unstaged `PhxAMDFB` VBL, AMD CC6 + CPPC EPP switching, `120 Hz → 60 Hz` on battery, and `taskpolicy -b` background throttling).
 
 **Native Wi-Fi + Bluetooth (2026-11-21; Wi-Fi verified after reboot, Bluetooth kexts updated afterwards):** this folder now has the ESP's state (PhxBringup on,
 `LauncherOption Full`, 3200×2000) plus:
@@ -57,7 +55,7 @@ removes such entries from the internal ESP again.
 
 | Component | Device | macOS |
 |---|---|---|
-| CPU | Ryzen 7 7840HS, 8C/16T (Family 19h Model 74h) | ✅ AMD Vanilla patches, core count = 8 |
+| CPU | Ryzen 7 7840HS, 8C/16T (Family 19h Model 74h) | ✅ AMD Vanilla patches (core count = 8) + `AMDRyzenCPUPowerManagement`/`SMCAMDProcessor` 3.52.1 (CC6 deep idle, CPPC/EPP, package power telemetry) |
 | iGPU | Radeon 780M `1002:15BF` rev C7, 512 MB UMA | ⚠️ Metal via nullarc v0.4.0-alpha (Tahoe 26.6) plus the `redmibook-15bf` bring-up — see below |
 | Display | 15.6" 3200×2000 120 Hz | ⚠️ First boot at 2560×1600; brightness through nullarc's `PhxAMDFB` (PWM, not yet tried on this panel) |
 | Wi-Fi | Intel AX210 `8086:2725` at `GPP6.WLAN` (swapped from MediaTek MT7922 on 2026-11-18) | ✅ AirportItlwm-Tahoe 2.0.0 + OCLP-CustoMac 3.0.3 Modern Wi-Fi root patch on 26.7.3 (2026-11-21): native `Wi-Fi` port `en0`, IO80211FamilyLegacy stack. itlwm + HeliPort kept as disabled fallback. put the card's MAC address in `ROM` (step 3) |
@@ -67,9 +65,9 @@ removes such entries from the internal ESP again.
 | Touchpad | ELAN2310 I2C (`I2CA.TPD0`, AMDI0010, GpioInt pin 8 on `\_SB.GPIO`) | ⚠️ VoodooI2C + VoodooI2CHID in **polling mode**: `SSDT-XOSI` + `_OSI→XOSI` (enables GPIO/I2CA/TPD0), `SSDT-TPD0` + `TPD0 _CRS→XCRS` (I2C-only `_CRS` under macOS), VoodooGPIO **off** — VoodooGPIOAMD 1.1 hangs at boot here, and without it a `GpioInt` in `_CRS` panics VoodooI2C in `getGPIOController` |
 | Keyboard | PS/2 `FUJ7401` (`KBC0`) | ✅ VoodooPS2Keyboard |
 | Webcam | Xiaomi `2B7E:C687` on `GP17.XHC1` port 1 | ❌ Disabled by `SSDT-USB-Reset` (avoids 60 s boot hang) |
-| Card reader | Realtek RTS525A | ❌ RealtekCardReader stops at Sonoma |
+| Card reader | Realtek RTS525A | ❌ RealtekCardReader stops at Sonoma (disabled on Darwin via `SSDT-PCI-PM.aml`) |
 | Fingerprint | FPC `10A5:9201` | ❌ Never works |
-| USB-C ×2 | USB 3.2 Gen 2, `GP19.XHC3`/`XHC4` (`1022:15C0`/`15C1`) | ✅ USB once mapped; ❌ no video out yet (nullarc) |
+| USB-C ×2 | USB 3.2 Gen 2, `GP19.XHC3`/`XHC4` (`1022:15C0`/`15C1`) | ✅ `XHC0`/`XHC3` mapped; unused `XHC1`/`XHC4` disabled via `SSDT-PCI-PM.aml`; ❌ no video out yet (nullarc) |
 | USB4 / TB | — | Not on this model: `NHI0`/`NHI1` exist in the DSDT only, no device on the PCI bus |
 | Battery | `EC0` + `BATT` | ✅ SMCBatteryManager + ECEnabler (`Tools/power/power-audit.sh` verifies `ExternalConnected` & live wattage) |
 

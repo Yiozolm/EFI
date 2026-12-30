@@ -11,9 +11,11 @@
    * `boot-args` 移除了 `msgbuf=1048576`、`debug=0x100`、`keepsyms=1`、`-v`，保留 `revpatch=cpuname,sbvmm ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1`。
    * **注意**：`phxdebug=1` **不可移除**——`PhxBringup.kext` 将所有 `phxctl`/`mesboot`/`bringup5.sh` GPU 启动与 SMU 调频接口都门控在 `phxdebug=1` 下，移除会导致 GPU 初始化失败（`0xe00002c7`）并触发 `phxboot.sh` 回退至固件帧缓冲。
    * `Misc -> Debug -> AppleDebug = false`、`Target = 0`（关闭 OpenCore 写盘日志）。
-3. **ACPI 与 DeviceProperties 清理孤儿硬件 (`SSDT-PCI-PM.aml` + `XHC1`/`XHC4`)**
-   * `EFI/OC/ACPI/SSDT-PCI-PM.aml` 仅在 `_OSI("Darwin")` 下对 4 个经实机 `IOACPIPlane` 验证无 DSDT `_STA` 冲突的无驱动 PCIe 端点返回 `_STA = 0`：`GPP7.DEV0`（Realtek RTS525A 读卡器）、`GP17.HDAU`（AMD HDMI 音频）、`GP17.ACP`（Audio CoProcessor）、`GP17.MP2C`（Sensor Fusion Hub），不影响 Windows/Linux。
-   * `DeviceProperties -> Add` 将 `UTBMap` 中 0 端口但持续卡在 `kPowerStateOn (100%)` 的 `XHC1` (`PciRoot(0x0)/Pci(0x8,0x1)/Pci(0x0,0x4)`) 与 `XHC4` (`PciRoot(0x0)/Pci(0x8,0x3)/Pci(0x0,0x4)`) 屏蔽为 `#disabled`，阻止 `AppleUSBXHCIPCI` 空载常驻。
+3. **ACPI 清理未驱动/空载 PCIe 端点 (`SSDT-PCI-PM.aml`)**
+   * 经本机 28 张 OEM ACPI 表（DSDT + SSDT-1..27）与实机 `IOACPIPlane` 逐项审计，`EFI/OC/ACPI/SSDT-PCI-PM.aml` 仅在 `_OSI("Darwin")` 下零冲突屏蔽 6 个无驱动或空载 PCIe 端点（Windows/Linux 不受影响）：
+     * `\_SB.PCI0.GPP7.DEV0`（Realtek RTS525A 读卡器 `10ec:525a`）与 `\_SB.PCI0.GP17.MP2C`（AMD Sensor Fusion Hub MP2 `1022:164a`）：无 OEM `_STA`/`_DSM`，注入 `_STA = 0` + `_DSM (#disabled)`。
+     * `\_SB.PCI0.GP17.XHC1`（`1022:15ba`）、`\_SB.PCI0.GP19.XHC4`（`1022:15c1`，均为 `UTBMap` 中 0 端口但原会卡在 `AppleUSBXHCIPCI` 100% ON 的 USB 控制器）、`\_SB.PCI0.GP17.HDAU`（AMD HDMI/DP 音频 `1002:1640`）与 `\_SB.PCI0.GP17.ACP`（AMD Audio CoProcessor `1022:15e2`）：因 OEM SSDT-21/22 已定义 `_STA` 且无 OEM `_DSM`，仅注入 `_DSM (#disabled)`（全部收口在 SSDT 中，无需额外写 `DeviceProperties`）。
+     * `GP17.AZAL` 未在 DSDT 中定义（仅在 OEM SSDT-22 中外部引用），刻意省略以防 `AE_NOT_FOUND`。
 4. **集成 AMD Zen 4 Phoenix CPU 电源管理 (`AMDRyzenCPUPowerManagement.kext` 3.52.1 + `SMCAMDProcessor.kext` 3.52.1)**
    * 来自 `DrogaBox/ryzenstatus-utils v1.98.0`（支持 macOS 26 Tahoe 与 Phoenix 19h/74h APU，启动默认保持保守 `hlt`，与 `PhxBringup` 的 GPU BAR5 SMU 邮箱完全物理隔离）。
    * 配合 `Tools/power/amd-cpu-pm.c`（`/usr/local/libexec/redmibook-amd-cpu-pm`），在桌面就绪后由 `battery-saver-agent` 自动开启 **CC6 深休眠** 与 **CPPC EPP 动态调优**。
@@ -31,6 +33,7 @@ sudo bash Tools/power/power-audit.sh
 报告会自动保存在 `~/Documents/power-audit-<时间>.log`，包含：
 * 实时电池电压/电流/瓦数（`W`）以及 `ExternalConnected` 异常预警
 * 是否仍在使用 4K 动态航拍壁纸（无 VCN 硬解时的 CPU 软解大户）
+* Radeon 780M SMU / GC 11.0.1 时钟门控寄存器（`0x16600`、`0xec48`、`0xee6b`）、`debug.phxfb_vbl_staged` / `debug.phx_hang_kills` 与 `AMDRyzenCPUPowerManagement` 遥测（封装功耗、Tctl、CC6、CPPC/EPP）
 * `NVMeFix` APST 状态、USB 控制器功耗状态、`VoodooI2C` 轮询状态、`awdl0` 接口状态
 * 唤醒大户（`top -o idlew`）、CPU 大户、`powermetrics` 功耗与中断分布
 * 最近 3 分钟 `launchd` 崩溃/10 秒重启风暴扫描
@@ -71,17 +74,17 @@ sudo bash Tools/power/tune-macos-power.sh --apply
 
 ---
 
-## 下一阶段：驱动与硬件级深省电路线（需在 `Yiozolm/nullarc` 与 DSDT 上跟进）
+## 下一阶段：驱动与硬件级深省电路线（需在 `Yiozolm/nullarc` 与外设驱动上跟进）
 
-用户态与 EFI 清理通常可砍掉 2–6 W 的无效消耗并消除后台空转；要让 7840HS + 780M 接近 Windows 续航，还需解决以下硬件层根因：
+前述 EFI、ACPI（`SSDT-PCI-PM`）、AMD CPU CC6/EPP 以及用户态 `phxctl` GC 11.0.1 MGCG+FGCG 时钟门控与 SMU 三时钟降压已经覆盖了最大的一波功耗；要进一步向 Windows 续航靠拢，剩余的高收益方向如下：
 
-1. **`PhxBringup.kext` / `nullarc` 补齐 AMD GFXOFF + SMU 功耗墙**（最大收益，预计再省 4–10 W）
-   * `PhxBringup` 已具备 `PhxBringup::smuMessage` 与 `setPowerState`，但尚未开启 Phoenix (SMU 13.0.4 / gfx1103) 的 **GFXOFF**（对应 UniXNU Adreno 830 的 IFPC 帧间断电）和 RDNA3 时钟门控（MGCG/CGCG）。
-   * 可参考 Linux `amdgpu` 的 `smu_v13_0_4_ppt.c` / `gfx_v11_0.c`，在 `bringup5.sh`/`PhxBringup` 中允许 GFXOFF，并增加通过 `notifyutil` 联动的 SMU 功耗墙（拔电/低电量限制 STAPM / Fast PPT / Slow PPT 至 12–18 W，限制 GFXCLK 上限）。
-   * 在 `PhxBringup::setPowerState(0)`（息屏）中实现类似 UniXNU `PianoDarkIdle` 的息屏联动：息屏强制 GFXOFF + 停掉无任务时的 `hangTick` 轮询与 `PhxAMDFB` 空闲 VBL 定时器。
-2. **触控板 `VoodooI2C` 轮询退避或修复 `VoodooGPIOAMD`**
-   * 当前 `SSDT-TPD0` 走纯轮询，持续打断 CPU 深休眠（C6/PC6）。短期可借鉴 `UniXNU` 的 `PianoPollBackoff.h` 给 `VoodooI2CHID` 轮询加空闲退避（无触摸退避到 40–50 ms，息屏停扫）；长期修复 Phoenix `AMDI0030` GPIO 中断。
-3. **ACPI 屏蔽未驱动的 PCIe 孤儿设备（防止卡死 Package C-states）**
-   * 根据本机 DSDT 路径，为无驱动的 **Realtek RTS525A 读卡器**、暂未启用的 **Senary SN6140 HDA 音频** 以及空载的 **`XHC1`/`XHC4`** 添加 `_OSI("Darwin")` 下的 `_STA = 0` / `_PS3` 屏蔽 SSDT，避免它们卡在 D0 态拖垮整机待机功耗。
-4. **若拔电后 `power-audit.sh` 仍显示 `ExternalConnected = Yes`**
-   * 参考 `EFI/README.md` 为 `\_SB.ACAD` 添加对应的 `SSDT-ADP1`（修复 `_PSR` 返回值）。
+1. **`PhxBringup.kext` / `nullarc` 补齐真正的 AMD Phoenix GFXOFF 与息屏联动**
+   * 目前已通过 `phxctl` 打开了 GC 11.0.1 MGCG+FGCG **时钟门控**和 SMU 13.0.4 三时钟降压；但真正能让 GFX 供电轨在帧间/息屏时断电归零的 **GFXOFF**（对应 UniXNU Adreno 830 的 IFPC 帧间断电）仍需在 `PhxBringup` / `nullarc` 驱动层（参考 Linux `amdgpu` `smu_v13_0_4_ppt.c` / `gfx_v11_0.c`）安全接入并做好 MMIO 访问保护。
+   * 在 `PhxBringup::setPowerState(0)`（息屏）中实现类似 UniXNU `PianoDarkIdle` 的内核态息屏联动：息屏强制 GFXOFF + 停掉无任务时的 `hangTick` 轮询与 `PhxAMDFB` 空闲 VBL 定时器。
+2. **电池态 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1）**
+   * 当前 `amd-cpu-pm` 已联动 CC6 深休眠与 CPPC EPP（`240`/`255`/`0`）。`AMDRyzenCPUPowerManagement` 3.52.1 内核驱动还内置了 `setCPBState`（核心睿频开关）、`setCppcPerfLimits` 及 SMU 功耗上限接口；若实测轻载日常使用时仍因瞬时睿频拉高整机功耗，可扩展 `amd-cpu-pm.c` 在电池/息屏态按需封顶。
+3. **触控板 `VoodooI2C` 轮询退避或修复 `VoodooGPIOAMD`**
+   * 当前 `SSDT-TPD0` 走纯轮询，持续打断已开启的 AMD CC6 深休眠。短期可借鉴 `UniXNU` 的 `PianoPollBackoff.h` 给 `VoodooI2CHID` 轮询加空闲退避（无触摸退避到 40–50 ms，息屏停扫）；长期修复 Phoenix `AMDI0030` GPIO 中断。
+4. **外设 PCIe D3hot / ASPM 核查与 `ACAD._PSR`**
+   * 核查被 `SSDT-PCI-PM` 屏蔽的外部 PCIe 端点（尤其是 `GPP7.DEV0` Realtek RTS525A 读卡器）与暂未启用驱动的 `00:08.1/00:00.6`（Senary SN6140 HDA）是否停留在 D0/非 ASPM 状态从而阻碍更深 Package C-state。
+   * 若拔电后 `power-audit.sh` 仍显示 `ExternalConnected = Yes`，参考 `EFI/README.md` 为 `\_SB.ACAD` 添加对应的 `SSDT-ADP1`（修复 `_PSR` 返回值）。
