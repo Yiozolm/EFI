@@ -40,9 +40,9 @@
 			</dict>
 			<dict>
 				<key>Comment</key>
-				<string>SSDT-RMNE.aml</string>
+				<string>Redundant with AirportItlwm en0 (IOBuiltin=Yes); kept disabled as fallback if reverting to itlwm</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>Path</key>
 				<string>SSDT-RMNE.aml</string>
 			</dict>
@@ -763,9 +763,9 @@
 				<key>BundlePath</key>
 				<string>NullEthernet.kext</string>
 				<key>Comment</key>
-				<string></string>
+				<string>Redundant with AirportItlwm en0 (IOBuiltin=Yes, IOPrimaryInterface=Yes); kept disabled as fallback if reverting to itlwm</string>
 				<key>Enabled</key>
-				<true/>
+				<false/>
 				<key>ExecutablePath</key>
 				<string>Contents/MacOS/NullEthernet</string>
 				<key>MaxKernel</key>
@@ -2375,7 +2375,7 @@
 				AAAAAAAAAAAAAAAAAAA=
 				</data>
 				<key>boot-args</key>
-				<string>revpatch=cpuname,sbvmm ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1</string>
+				<string>revpatch=cpuname,sbvmm ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1 -itlwmhe -itlwmbf</string>
 				<key>csr-active-config</key>
 				<data>
 				fwgAAA==
