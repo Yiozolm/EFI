@@ -245,16 +245,39 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
 - **唤醒顺序：** 等 `PhxBringup` 就绪 → 重建模式 → `recalibrateBase()` → 恢复 `dcn_pg` 与 `VBIOSSMC` → DRR → Zero-Copy → `familyDidWake()`。
 - `displayPower(false/true)` 已经负责退出并续接 Zero-Copy（`fZcResumeOnWake`），模式重建必须在它续接之前完成。
 
-### 2.6 EFI / XNU 前置依赖（Phase A：裸 GOP 先行验证）
+### 2.6 EFI / XNU 前置依赖（Phase 3A：纯 GOP S4 首轮实机通过，2026-12-31）
 
-建议先在 `-phxbringupoff -phxfboff` 下跑通系统层 S4，再与 `nullarc` 联调。Phase A 不依赖 GPU 代码，可以并行推进。
+建议先在 `-phxbringupoff -phxacceloff` + `/Users/Shared/gpu/phxboot-off`（由 `PhxAMDFB` 接管纯 UEFI GOP 48 Hz，**不加 `-phxfboff`**，原因见第 5 项实机发现）下跑通系统层 S4，再与 `nullarc` 联调。Phase 3A 不依赖 780M 渲染/固件带起，已于 **2026-12-31 完成实机首轮真硬件 ACPI S4 断电唤醒验证**。以下 6 项结论均已对本机 Tahoe 26.7.3（`25G342`）`BootKernelExtensions.kc`、`SystemKernelExtensions.kc`、实时 `ioreg`、OpenCore `AppleHibernate.c`/`KernelSupport.c`、Lilu `kern_rtc.cpp`/`kern_nvram.cpp`、`HibernationFixup 1.5.4` 源码及实机 S4 运行日志完成核实：
 
-1. **Blocker 2，睡眠门控：** `AppleACPIPlatform::resolveSystemStateSupport()` 在只有 `S4 S5` 时把 `fCanSleep` 置 0，`queryPlatformCanSleep()` 返回 `0xe00002e2`。nullarc `KNOWN_ISSUES.md` §4 已有 `IOPMSystemSleepPolicyHandler` 方案（强制返回 `kIOPMSleepTypeHibernate`），应先评估它是否足够，再考虑 `HibernationFixup` 类补丁。
-2. **Blocker 3，`_pat_init()`：基本解除。** `[实机已验证]`
-   - 已启用的 “Shaneee / Zormeister Fix PAT 15.0+” 补丁没有限定函数，`Count = 0`。在磁盘上的 26.7.3 内核中匹配两处：`_mtrr_update_all_cpus` 附近和 `_pat_init + 0x6a`。唤醒时 `_pat_init()` 会写入与开机相同的值。
-   - 该补丁把 PAT 全部条目设为 `0x06`（WB），表里没有 WC 项。因此 v1 的“BAR0 WC 正常”不能直接当验收标准。先读出当前 `IA32_PAT (0x277)` 与 MTRR，验收改为**唤醒后与开机时一致**。
-   - 依据是仓库 `config.plist` 与 2026-12-30 的 ESP 备份，当时没有挂载实际 ESP。
-3. **OpenCore 与用户态：** `HibernateMode = NVRAM/Auto`、`HibernateSkipsPicker = True`、`DiscardHibernateMap = True`；`battery-saver-agent.sh` 增加唤醒监听，清除 `.on` / `.profile` 状态缓存，重新下发 CC6 / EPP / CPPC。
+1. **Blocker 2a — `AppleACPIPlatform` 无 `_S3` 门控（须 1 字节内核补丁，绝不伪造 `_S3`）：** `[实机已验证]`
+   - 反汇编 `RootDomainUserClient::secureSleepSystem` → `sleepSystemOptions` → `privateSleepSystem` → `dispatchPowerEvent(8)`（`0xffffff8000b4f4e6`）→ `evaluatePolicy` → `checkSystemSleepAllowed()`（`0xffffff8000b4b588..0xb4b644`）：普通 `hibernatemode 25` **不置位** `mustHibernate()`（`0x1ef & 0x04` / `0x1f0 & 0x08` 仅限紧急低电/过热），因此所有常规睡眠/合盖都会在调用睡眠策略之前先查 `AppleACPIPlatformExpert::queryPlatformCanSleep()`（`0xffffff800147d90a`）。
+   - `resolveSystemStateSupport()`（`0xffffff800147eb89`）仅以 `shrb $0x3, %cl` 检查 `_S3`（bit 3）和 `\_SB.LPS0`（bit 0），导致 `fCanSleep (0x16c) = 0` 并直接返回 `0xe00002e2`。
+   - **最小修法**：对 `com.apple.driver.AppleACPIPlatform` 施加 1 字节 OpenCore `Kernel → Patch`（`Count = 1`，`MinKernel = 25.0.0`，该 20 B 序列在 67 MB `BootKernelExtensions.kc` 中唯一命中 1 次）：`89c1c0e90380e101a8010fb6c9ba010000000f44d1` → `89c1c0e90480e101a8010fb6c9ba010000000f44d1`（`shrb $0x3 → $0x4`，允许真 `_S4` 置位 `fCanSleep = 1`，不在 ACPI 中注入假 `_S3`）。
+2. **Blocker 2b — `X86PlatformPlugin` 已占槽 + `MacBookPro16,1` `SLPT` 陷阱（必须设 `standby 1`！）：** `[实机已验证]`
+   - `kmutil showloaded` 确认 **`X86PlatformPlugin`（id 145）与 `X86PlatformShim`（id 187）已加载**，且已占据 `IOPMrootDomain` 全局唯一的 `IOPMSystemSleepPolicyHandler` 槽位（`callPlatformFunction @ 0xffffff8000b46515` 重复注册直接返回 `0xe00002c5 kIOReturnExclusiveAccess`）。因此 `nullarc` `KNOWN_ISSUES.md` §4 的独立注册方案**无法生效**；要么直接走 `MacBookPro16,1` 原生 `SLPT` 表，要么像 `HibernationFixup` 一样经 Lilu hook `X86PlatformPlugin::sleepPolicyHandler`。
+   - 解码本机实时 `IOPlatformSystemSleepPolicy`（`SLPT` 328 B，10 条规则）并反汇编 `evaluateSystemSleepPolicy`（`0xffffff8000b4c326..0xb4c34b`）：
+     - **`hibernatemode 25` + `standby 0`（致命暗坑）**：XNU 置位 `kIOPMSleepFactorHibernateForced (0x10000)`，但 `MacBookPro16,1` 的 10 条 `SLPT` 规则**均不匹配 `0x10000`** → 落入兜底项 `[9]` 返回 `DeepIdle (7)` → 降级为 `NormalSleep (2)` → `evaluateSystemSleepPolicyEarly()`（`0xffffff8000b50637..0xb50658`）置位 `fSkipHibernate` → `getHibernateSettings()`（`0xffffff8000b5e752`）**将 `hibernatemode` 清零** → 不写 `sleepimage` 并直接撞不存在的 `_S3`！
+     - **`hibernatemode 25` + `standby 1` + `autopoweroff 0`（正确路径）**：XNU 置位 `kIOPMSleepFactorStandbyForced (0x20)` → **无条件命中 `SLPT` Entry `[2]`**（`pmMask=0x20, ppMask=0`，不看 AC/电池/USB/WOMP）→ 返回 `kIOPMSleepTypeStandby (5)` → `getSystemStateForSleepType(5)`（`0xffffff8001480102`）映射为 **真 ACPI S4 (`4`)** → `sleepPlatform()` 调 `_AcpiEnterSleepStatePrep(4)` → `_hibernate_write_image()` 写盘返回 `2`（`kIOHibernatePostWriteHalt`）→ `_PE_halt_restart(0)` → `platformHaltRestart(0)`（`0xffffff8001480d3d..0xd48`：`cmpl $4, 0x10c; sete; xorl $5` → `4`）调 **`_AcpiEnterSleepState(4)` 真 S4 断电，全程零触碰 `_S3`**。
+3. **Blocker 2c — 本机 128 B 单 Bank RTC 与 `HibernationFixup 1.5.4` 的 `hbfx-ahbm=65` 必需参数：** `[实机已验证]` `[上游原文]`
+   - 本机 `RTC`（`PNP0B00`）实时 `ioreg` 仅暴露 `IODeviceMemory = ({"address"=112,"length"=2})`（`0x70..0x71`，长度 2 < 4）。`AppleRTC::start()`（`0xffffff8001c266b6..0x1c266cf`）据此置 `fRtcMemorySize = 128`，故 `AppleRTC::setHibernateState()`（`0xffffff8001c281d8`）直接返回 `0xe00002db`：**既不写 CMOS Bank 2（零 CMOS 破坏风险），也不写 `/options` NVRAM**。
+   - `Lilu` `RTCStorage::checkExtendedMemory()`（`kern_rtc.cpp:41-46`）经 `AppleRTCUserClient` 读偏移 `0xB4`，在 128 B RTC 下必返回 `false`，可触发 `HibernationFixup` 通过 `IODTNVRAM::setProperty` + `IODTNVRAM::sync()` 将 `IOHibernateRTCVariables` 刷入原生 SPI Flash NVRAM。
+   - **源码暗坑（`HibernationFixup` `kern_hbfx.cpp:668-674`）**：`HBFX::IOHibernateSystemSleep` 钩子位于 `if (autoHibernateModeEnabled || ...)` 内，**默认 `hbfx-ahbm=0` 时根本不挂钩**，会导致 128 B RTC 机器 100% 变冷启动！必须传 **`hbfx-ahbm=65`**（`EnableAutoHibernation (1) | DoNotOverrideWakeUpTime (64)`）：激活 NVRAM 写入与默认 `IOPCIBridge::restoreMachineState` PCIe `MemorySpace` 补丁、跳过 RTC 闹钟改写，且因 `isStandbyEnabled()`（`kern_hbfx.cpp:1210`）要求 `latestHibernateMode == 3`，在 `hibernatemode 25` 下不会干扰 `SLPT[2]`。
+   - `HibernationFixup 1.5.4`（2025-07-07，支持 `KernelVersion::Tahoe`）全部 **11/11** 目标符号已核实存在于本机 Tahoe `25G342` `BootKC`/`SysKC`。
+4. **Blocker 3 — XNU S4 唤醒 CPU / MSR / PAT / TSC 路径：全部核实干净。** `[实机已验证]`
+   - 反汇编 `_hibernate_machine_entrypoint`（`0xffffff80001000f0`）→ `_acpi_sleep_kernel` 恢复路径（`0xffffff80004e3d55..0x4e3fed`）及 AP 唤醒 `_i386_init_slave`（`0xffffff80004c79c0`）：
+     - **`_pat_init` (`0x4e5830`)**：已被实时 ESP 启用的 `Shaneee / Zormeister Fix PAT 15.0+`（`Count = 0`，`phase0d-probe.sh` 已核实 ESP == 仓库）同时命中 `_mtrr_update_all_cpus+0x27c` 与 `_pat_init+0x6a`，冷唤醒后会将 `IA32_PAT (0x277)` 恢复为开机一致的 `0x06060606_06060606`（全 WB，验收改为**唤醒前后 `0x277` 与 MTRR 一致**）。
+     - **`_mtrr_update_cpu` (`0x4e52c0`)**、**`_mca_cpu_init` (`0x4ce450`)**：仅访问标准 x86 MTRR/MCA MSR，与开机路径一致。
+     - **`_ucode_update_wake_and_apply_cpu_was` (`0x4e78e0`)**：`_global_update == NULL` 跳过 `wrmsr(0x79)`，尾调 `_cpuid_do_was` 受 CPUID 特性位门控；**`_xcpm_init` (`0x4f3b60`)** 首指令判 `_xcpm_mode == 0` 直接返回；**`_rtc_nanotime_init` (`0x4d3b20`)** 用 `lfence; rdtsc` 重建 TSC 基准并更新 `commpage`，消除 S4 断电 TSC 归零。
+5. **OpenCore、`IONDRVFramebuffer` `.Display_boot` 阻塞发现与纯 GOP 隔离配置：** `[实机已验证]` `[上游原文]`
+   - OpenCore：`Misc → Boot → HibernateMode = NVRAM`、`HibernateSkipsPicker = True`；`Kernel → Quirks → DisableRtcChecksum = True`（预防性保护）；`NVRAM → WriteFlash = True` 与 16 MB SPI Flash `MmioWhitelist` 已就绪且不清除 `boot-image`/`IOHibernateRTCVariables`；OpenCore `AppleHibernate.c:171-206` 读取 `IOHibernateRTCVariables` 后立即从非易失 NVRAM 删除并写入仅本次有效的易失性 `boot-image-key`/`boot-signature`，具备单次自愈防死循环保护。
+   - **`DiscardHibernateMap` 实测确认**：依 OpenCore `KernelSupport.c:456-505` 与 `Configuration.tex`，实机 **`DiscardHibernateMap = False`（Route 2）首测即稳定通过**，无需退回 `True`。
+   - **实机新发现 — 裸 `.Display_boot`（`-phxfboff`）硬编码阻塞系统睡眠**：首次加 `-phxfboff` 退回 Apple `IONDRVFramebuffer`（`.Display_boot`）后，`pmset sleepnow` 在 `darkwakelinger` 结束时停在 DarkWake 拒绝进 S4；`pmset -g assertions` 抓出唯一阻塞 `System sleep preventers: .Display_boot`。反汇编 `SystemKernelExtensions.kc` 中 `IONDRVFramebuffer::initForPM()`（`0x14d3ebe0`）证实：只要 `OSDynamicCast(IOBootNDRV, fNDRV) != nullptr`，Apple **无条件向所有电源态硬编码 `kIOPMPreventSystemSleep`（`CapabilityFlags = 0x8010`）**。
+   - **零 hack 隔离方案**：去掉 `-phxfboff`，以 **`hbfx-ahbm=65 -hbfxdbg -phxbringupoff -phxacceloff`** + `/Users/Shared/gpu/phxboot-off` 启动（脚本 `Tools/power/sync-esp-phase3a-s4.sh` + 暂存官方 `HibernationFixup 1.5.4` RELEASE `Tools/power/phase3a/HibernationFixup.kext`）。`PhxBringup`/`NMXAccel`/PSP/RLC/SMU/SDMA/DSC120 全关，仅 `PhxAMDFB` 在纯 UEFI GOP 48 Hz 软件模式接管显示（`CapabilityFlags = 0x8000` 无 `kIOPMPreventSystemSleep`，自带 `setPowerState()` + `familyDidWakeGated()`）；系统侧设 `sudo pmset -a hibernatemode 25 standby 1 powernap 0 proximitywake 0 tcpkeepalive 0 womp 0`（实机 `pmset -g cap` 不支持 `autopoweroff` 可省略）。*注：因 `phxboot-off` 早于 AuxKC 加载 `PhxAMDFB` 退出，纯 GOP 测试冷启动会触发 `PhxAMDFB` 120 s 安全持有（`busy 120031 ms`），不影响 S4 唤醒；回滚至 780M M2 时需补 `nvram phxfb-boot=1` 并 force-sync。*
+6. **Phase 3A 实机首轮 S4 实测结果（2026-12-31 `15:21:56 → 15:23:39`）：** `[实机已验证]`
+   - **真 S4 断电与恢复**：`kern.hibernatecount: 0 → 1`，`IOHibernateState = <02000000>`，写入 `/var/vm/sleepimage`（`1.54 GB`），真硬件 ACPI S4 完全断电 `103 s`，按电源键后 OpenCore 自动跳过 picker 交接 `boot.efi`（`Wake from Standby [CDNVA]`，`hibmode=25`，`rd=122 ms`，**`WakeTime: 2.453 sec`**），唤醒后 `boot-image` 与 `IOHibernateRTCVariables` 均已自动清空，`HBFX` 零报错。
+   - **非 GPU 外设唤醒全在线**：`en0` Intel AX210（`status: active`、IP 正常、`GPP6/WLAN` ASPM L1.2 属性完整）、Intel BT（`State: On`、`v12490 c12490`、`BluetoothTransportConnected=Yes`）、`SimpleHDA`（`AppleHDACodecGeneric`/`AppleHDADriver` 及内建输出/麦克风/线路输入在线）、`VoodooGPIOAMD` + `VoodooI2CHIDDevice` 触控板、`ApplePS2Controller` 键盘、`XHC0/1/3`、`NVMe`、`SMCBatteryManager`（`CycleCount=73`）、`AMDRyzenCPUPowerManagement`（`cc6_on=1`、`cppc_active=1`）、`PhxAMDFB` 画面完整恢复。
+   - **回滚核验**：执行 `sync-esp-phase3a-s4.sh --rollback` + 删除 `phxboot-off` + 重置 `phxfb-boot=1` 与 `pmset` 后，780M 120 Hz M2（`agdc=1`、`zerocopy=3`、`drr_cur_hz=120`、`phx_pm_state=1`）干净复原。
+   - **剩余门禁**：尚待补齐连续 5/5 轮（含拔电电池态 S4）、唤醒后耳听音频播放与实时 `IA32_PAT`/MTRR 一致性核对，随后转正进默认 `EFI/OC/`；`battery-saver-agent.sh` 在 Phase 3B 前需补唤醒监听以清空 `.on`/`.profile` 缓存并重发 CC6/EPP/CPPC。
 
 ---
 
@@ -379,13 +402,13 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
 
 | 阶段 | 任务 | 归属 | 验收门禁 | 回退 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Phase 0a** 同步 | 实机启动脚本的 TMR 与固件检查同步回仓库；`PHX_VRAM_TMR_CAP` 提高到能容纳 `0x4A00000`，超限改为报错而不是截断 | nullarc | 仓库与实机脚本 diff 只剩有意差异；17 份固件 `status 0` | 保留实机脚本备份 |
-| **Phase 0b** PM | B1 + B2 + B3 一起修；加调试入口强制 `1 → 0 → 1`；修 `doSubmit()` 的假完成路径 | `PhxBringup` | `PhxBringup` 父节点为 `VGA@0`，自环消失，`CurrentPowerState = 1`；强制循环后 `phx_irq_count` 继续增长；息屏唤醒 20 次正常 | 换回 build 41 |
-| **Phase 0c** DSC0 | `setDcnUnusedPg()` 只关未使用的 DSC | `PhxAccel` | ODM 模式行为不变；`single` 模式下 `dcn_pg=1` 不断流 | `phxfb_dcn_pg=0` |
+| **Phase 0a** 同步 | 实机启动脚本的 TMR 与固件检查同步回仓库；`PHX_VRAM_TMR_CAP` 提高到能容纳 `0x4A00000`，超限改为报错而不是截断（**2026-12-31 `nullarc` `8de5a43` b42 已落地，仓库 `PhxBringup.kext` 已同步至 b43**） | nullarc | 仓库与实机脚本 diff 只剩有意差异；17 份固件 `status 0` | 保留实机脚本备份 |
+| **Phase 0b** PM | B1 + B2 + B3 一起修；加调试入口强制 `1 → 0 → 1`；修 `doSubmit()` 的假完成路径（**2026-12-31 `nullarc` `8de5a43` b42 已落地**：消除 `VGA@0` 自环，21 次 `phx_pm_cycle` + 20 次息屏通过；`ccad24f` b43 + `0c44b3f` `mesboot` B-73/74/75 同步完成 SDMA 启动与空闲 800 MHz/0.70 V） | `PhxBringup` | `PhxBringup` 父节点为 `VGA@0`，自环消失，`CurrentPowerState = 1`；强制循环后 `phx_irq_count` 继续增长；息屏唤醒 20 次正常 | 换回 build 41 |
+| **Phase 0c** DSC0 | `setDcnUnusedPg()` 只关未使用的 DSC（**2026-12-31 `nullarc` `8de5a43` B-68 代码已落盘，待单管线实机复测**） | `PhxAccel` | ODM 模式行为不变；`single` 模式下 `dcn_pg=1` 不断流 | `phxfb_dcn_pg=0` |
 | **Phase 0d** 基线 | 接入 SMU PM Table（**2026-12-31 工具已落盘**：`amd-cpu-pm pmtable` 读 `0x004C0007` + `power-audit.sh` + `phase0d-probe.sh`）；测电池暗屏与亮屏静置，每次 ≥ 10 min、各 3 次；只读探测 DPCD、`0x277` 与 MTRR | `Tools/power` | 同条件三次结果相差 < 5% | 只读 |
-| **Phase 1** 亮屏 | ① ATHUB → HDP → NBIO → IH 逐项开；② 方案 A（ODM + Z8）与 B（单管线不压缩）对比；③ 排空即 Allow GFXOFF | `PhxBringup` + `PhxAccel` | 每项 10 min 轻负载 + Metal 压测：0 `phx_hang_kills`、0 `0xFFFFFFFF`、`phx_irq_polls` 占比不升、功耗下降超过测量误差 | 各项独立开关 |
+| **Phase 1** 亮屏 | ① ATHUB → HDP → NBIO → IH 逐项开（b43 `debug.phx_ip_cg` + `debug.phx_gfxoff_drain_us` 已落盘实测，省电 ≤0.2 W 默认关）；② 方案 A（ODM + Z8）与 B（单管线不压缩）对比；③ 排空即 Allow GFXOFF | `PhxBringup` + `PhxAccel` | 每项 10 min 轻负载 + Metal 压测：0 `phx_hang_kills`、0 `0xFFFFFFFF`、`phx_irq_polls` 占比不升、功耗下降超过测量误差 | 各项独立开关 |
 | **Phase 2** 暗屏 | Stage 1 → 2 → 3 | `PhxAccel` + 启动脚本 | 每阶段 20 次息屏唤醒，含 5 min 长暗屏；0 黑屏、花屏、WindowServer 崩溃 | 退回仅关背光 |
-| **Phase 3A** 系统 S4 | 裸 GOP 下跑通 `hibernatemode 25`（可与 Phase 1 并行） | EFI | 连续 5 次断电恢复；`0x277` 与 MTRR 前后一致；外设在线 | 恢复原 `hibernatemode` |
+| **Phase 3A** 系统 S4 | `PhxAMDFB` 纯 GOP（`-phxbringupoff -phxacceloff` + `phxboot-off`，**不可加 `-phxfboff`** 以规避 `.Display_boot` `0x8010` 阻塞）下用 `AppleACPIPlatform` 1 B `_S4` 补丁 + `HibernationFixup 1.5.4`（`hbfx-ahbm=65`）+ `HibernateMode=NVRAM` + `DiscardHibernateMap=False` + `pmset -a hibernatemode 25 standby 1` 跑通真 S4（**2026-12-31 首轮实机通过**：`kern.hibernatecount=1`、`WakeTime=2.453 s`、非 GPU 外设全在线、已干净回滚；待补连续 5/5 轮含电池态） | EFI | 连续 5 次断电恢复；`0x277` 与 MTRR 前后一致；非 GPU 外设全在线 | `sync-esp-phase3a-s4.sh --rollback` |
 | **Phase 3B** GPU S4 | §2.2–§2.5 | 全部 | **先决条件：0a、0b、3A 全部通过。** 多窗口、视频、终端场景连续 5 次断电恢复；地址不一致时能干净拒绝 | `-phxbringupoff` |
 | **Phase 4** 收尾 | 定位反复映射的客户端；常驻 `AllowGfxOff` 实验 | nullarc | 映射量或提交延迟有可测改善 | 各项独立开关 |
 
@@ -429,7 +452,7 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
 
 编码前或实测时需要逐项关闭：
 
-1. `VGA@0` 的电源自环对系统睡眠的实际影响。
+1. ~~`VGA@0` 的电源自环对系统睡眠的实际影响。~~ **（2026-12-31 已关闭 `[实机已验证]`）**：`nullarc` `PhxBringup` b42/b43（`8de5a43`，已同步至本仓库 `EFI/OC/Kexts/PhxBringup.kext`）已修复 `B-67` 电源树父子关系并通过 21 次 `phx_pm_cycle` 与 20 次息屏验证。
 2. 让 `PhxAMDFB` 成为 `PhxBringup` 的电源子节点后，息屏、唤醒的回调顺序。
 3. 实际 ESP 中的 PAT 补丁与仓库配置是否一致；当前 `IA32_PAT` 与 MTRR 的真实值。**（2026-12-31 部分关闭 `[实机已验证]`）**：`phase0d-probe.sh` 只读挂载 `disk0s1` 核对确认 `PAT patches match repo == live ESP: True`，实时启用的 `Shaneee / Zormeister | Fix PAT | 15.0+`（`Count=0`，`Replace=89c0b806060606ba060606060f309090` → 写 `0x06060606_06060606` 至 `IA32_PAT 0x277`）与仓库一致；仅剩 Phase 3A 实测唤醒前后实时 MTRR 读数。
 4. ~~上游 SDMA 与 MMHUB 门控函数只有摘要，未读到函数原文。~~ **（2026-12-31 已关闭 `[上游原文]`）**：已核对 `torvalds/linux/master` 原文，`mmhub_v3_0_1.c` 的 MGCG/LS 仅读写 `regMM_ATC_L2_MISC_CG`，`sdma_v6_0.c` 的 `sdma_v6_0_set_clockgating_state()` 为空实现 `return 0;`。
