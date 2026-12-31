@@ -1024,8 +1024,53 @@ start_boot_retry_if_needed() {
   retry_pid=$!
 }
 
+hibernate_count() {
+  _hc=$(sysctl -n kern.hibernatecount 2>/dev/null || true)
+  case "$_hc" in ''|*[!0-9]*) echo 0 ;; *) echo "$_hc" ;; esac
+}
+
+wait_gpu_awake() {
+  _i=0
+  while [ "$_i" -lt 25 ]; do
+    _pm=$(sysctl -n debug.phx_pm_state 2>/dev/null || true)
+    case "$_pm" in
+      0) _i=$((_i + 1)); sleep 0.2 2>/dev/null || sleep 1 ;;
+      *) return 0 ;;
+    esac
+  done
+  return 0
+}
+
+resync_after_hibernate() {
+  _cur_hc=$(hibernate_count)
+  if [ ! -f "$STATE_DIR/hibernate.count" ]; then
+    printf '%s\n' "$_cur_hc" > "$STATE_DIR/hibernate.count"
+    return 1
+  fi
+  _prev_hc=$(cat "$STATE_DIR/hibernate.count" 2>/dev/null || echo 0)
+  case "$_prev_hc" in ''|*[!0-9]*) _prev_hc=0 ;; esac
+  [ "$_cur_hc" -gt "$_prev_hc" ] || return 1
+  printf '%s\n' "$_cur_hc" > "$STATE_DIR/hibernate.count"
+  # Wait for PhxBringup/PhxAMDFB kernel S4 rebuild to settle before touching VBIOSSMC/SMU
+  wait_gpu_awake
+  if acquire_lock; then
+    # PhxBringup b44 restores CGPG, ip_cg, GFXOFF, and SMU 0x30/0x25/0x1B/0x1E/0x1D;
+    # PhxAMDFB restores DSC120, dcn_pg, MSA ignore, DRR, Zero-Copy, and VBIOSSMC 0x07/0x15.
+    # Clear caches for hardware registers NOT restored by nullarc after S4 power-off:
+    #   - AMDRyzenCPUPowerManagement CC6 / EPP / CPPC cap (BIOS resets CPU MSRs on cold wake)
+    #   - VBIOSSMC 0x08 (DeepSleep=100) via dcn_lp.on
+    rm -f "$STATE_DIR/cpu_cc6.on" "$STATE_DIR/cpu_epp.profile" "$STATE_DIR/dcn_lp.on"
+    cpu_cppc_cap_restore
+    release_lock
+  fi
+  say "s4-wake: detected kern.hibernatecount $_prev_hc -> $_cur_hc; cleared stale CPU PM & VBIOSSMC caches"
+  return 0
+}
+
 evaluate() {
   # $1 = wait | nowait
+  hib_woke=0
+  resync_after_hibernate && hib_woke=1
   w=$(want_mode)
   prev=$(cur_state)
   case "$w" in
@@ -1040,9 +1085,13 @@ evaluate() {
         restore_normal
         say "normal mode (AC, LPM=0, display=1): restored full clocks & normal policy"
       fi
-      if always_on_pending normal; then
+      if [ "$hib_woke" = 1 ] || always_on_pending normal; then
         [ "$1" = wait ] && wait_min_up
-        [ "$(want_mode)" != off ] && acquire_lock && { apply_always_on normal; release_lock; }
+        if [ "$(want_mode)" != off ] && acquire_lock; then
+          apply_always_on normal
+          [ "$hib_woke" = 1 ] && cpu_epp_apply normal
+          release_lock
+        fi
       fi
       ;;
     save)
@@ -1109,7 +1158,7 @@ case "${1:-}" in
     if [ ! -r "$STATE_DIR" ]; then
       echo "note: $STATE_DIR is not readable (re-run with sudo for live conf/state/log)"
     fi
-    echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
+    echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) hibernate_count=$(hibernate_count) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
     echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1)"
     echo "smu_targets: save=$(conf_get bat_gfx_mhz 400)/$(conf_get bat_fclk_mhz 400)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"
@@ -1176,6 +1225,7 @@ if applied_any || [ "$(cur_state)" != normal ]; then
   restore_all
   say "start: restored stale state from previous run"
 fi
+printf '%s\n' "$(hibernate_count)" > "$STATE_DIR/hibernate.count"
 
 ensure_default_defer_list
 start_lw_guard_if_needed

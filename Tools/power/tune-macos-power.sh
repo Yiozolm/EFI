@@ -90,9 +90,11 @@ apply_pmset() {
     "halfdim 1"
     "displaysleep 3"
     "sleep 0"
-    "standby 0"
+    # MacBookPro16,1 SLPT[2] requires standby=1 alongside hibernatemode=25 for real ACPI S4
+    # (standby=0 falls through to NormalSleep and zeroes hibernatemode).
+    "standby 1"
     "autopoweroff 0"
-    "hibernatemode 0"
+    "hibernatemode 25"
   )
 
   if [[ "$dry" -eq 1 ]]; then

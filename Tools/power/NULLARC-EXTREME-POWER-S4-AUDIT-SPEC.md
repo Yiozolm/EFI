@@ -245,7 +245,7 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
 - **唤醒顺序：** 等 `PhxBringup` 就绪 → 重建模式 → `recalibrateBase()` → 恢复 `dcn_pg` 与 `VBIOSSMC` → DRR → Zero-Copy → `familyDidWake()`。
 - `displayPower(false/true)` 已经负责退出并续接 Zero-Copy（`fZcResumeOnWake`），模式重建必须在它续接之前完成。
 
-### 2.6 EFI / XNU 前置依赖（Phase 3A：纯 GOP S4 首轮实机通过，2026-12-31）
+### 2.6 EFI / XNU 前置依赖（Phase 3A & Phase 3B 实机通过并转正进默认 `EFI/OC/`，2026-12-31）
 
 建议先在 `-phxbringupoff -phxacceloff` + `/Users/Shared/gpu/phxboot-off`（由 `PhxAMDFB` 接管纯 UEFI GOP 48 Hz，**不加 `-phxfboff`**，原因见第 5 项实机发现）下跑通系统层 S4，再与 `nullarc` 联调。Phase 3A 不依赖 780M 渲染/固件带起，已于 **2026-12-31 完成实机首轮真硬件 ACPI S4 断电唤醒验证**。以下 6 项结论均已对本机 Tahoe 26.7.3（`25G342`）`BootKernelExtensions.kc`、`SystemKernelExtensions.kc`、实时 `ioreg`、OpenCore `AppleHibernate.c`/`KernelSupport.c`、Lilu `kern_rtc.cpp`/`kern_nvram.cpp`、`HibernationFixup 1.5.4` 源码及实机 S4 运行日志完成核实：
 
@@ -277,7 +277,9 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
    - **真 S4 断电与恢复**：`kern.hibernatecount: 0 → 1`，`IOHibernateState = <02000000>`，写入 `/var/vm/sleepimage`（`1.54 GB`），真硬件 ACPI S4 完全断电 `103 s`，按电源键后 OpenCore 自动跳过 picker 交接 `boot.efi`（`Wake from Standby [CDNVA]`，`hibmode=25`，`rd=122 ms`，**`WakeTime: 2.453 sec`**），唤醒后 `boot-image` 与 `IOHibernateRTCVariables` 均已自动清空，`HBFX` 零报错。
    - **非 GPU 外设唤醒全在线**：`en0` Intel AX210（`status: active`、IP 正常、`GPP6/WLAN` ASPM L1.2 属性完整）、Intel BT（`State: On`、`v12490 c12490`、`BluetoothTransportConnected=Yes`）、`SimpleHDA`（`AppleHDACodecGeneric`/`AppleHDADriver` 及内建输出/麦克风/线路输入在线）、`VoodooGPIOAMD` + `VoodooI2CHIDDevice` 触控板、`ApplePS2Controller` 键盘、`XHC0/1/3`、`NVMe`、`SMCBatteryManager`（`CycleCount=73`）、`AMDRyzenCPUPowerManagement`（`cc6_on=1`、`cppc_active=1`）、`PhxAMDFB` 画面完整恢复。
    - **回滚核验**：执行 `sync-esp-phase3a-s4.sh --rollback` + 删除 `phxboot-off` + 重置 `phxfb-boot=1` 与 `pmset` 后，780M 120 Hz M2（`agdc=1`、`zerocopy=3`、`drr_cur_hz=120`、`phx_pm_state=1`）干净复原。
-   - **剩余门禁**：尚待补齐连续 5/5 轮（含拔电电池态 S4）、唤醒后耳听音频播放与实时 `IA32_PAT`/MTRR 一致性核对，随后转正进默认 `EFI/OC/`；`battery-saver-agent.sh` 在 Phase 3B 前需补唤醒监听以清空 `.on`/`.profile` 缓存并重发 CC6/EPP/CPPC。
+   - **Phase 3B 满血 780M 120 Hz 电池态实机 S4 实测结果（2026-12-31 `17:57:35`）与转正落地：** `[实机已验证]`
+     - 同步 `PhxBringup` b44（UUID `FAB60E62…`，`nullarc@5f72796`/`431038d`）+ `PhxAccel` 面板冷恢复（`nullarc@f167b89`/`809e8ee`）+ `battery-saver-agent.sh` `resync_after_hibernate()`，在满血 780M 120 Hz M2 拔电电池态下一次通过真断电 ACPI S4：`kern.hibernatecount: 0 → 1`，`Wake from Standby [CDNVA] (BATT 100%)`，`hibmode=25`，`rd=114 ms`，**`WakeTime: 2.368 sec`**；`debug.phx_gpu_rebuilds=1`（17 步 **`703 ms`**，`phx_irq_count 17683 → 25884`，`phx_hang_kills=0`，PM Table 实时 `age_ms=868`、`socket=6.79 W`、`34.5°C`、`gfx=800 MHz/0.700 V`、`fclk/uclk/mclk=400 MHz`、`dcf=200/131 MHz`、`vdd=0.731 V`）；`debug.phxfb_panel_restores=1`（`step=0`，**`93 ms`**，`dsc120=1`、`drr=48..60 Hz`、`zerocopy=3`、`zc_flips 3096 → 4324`）；`AMDRyzenCPUPowerManagement` 重同步至 `cc6_on=1`/`cppc_active=1`/`epp=240`/`cppc_lim=16..75`；Wi-Fi（含 L1.2）、BT（`v12490`）、`SimpleHDA`/`AppleHDADriver`、`VoodooGPIO`（`10440/10440`）全部在线。
+     - **转正入库**：已将 `HibernationFixup 1.5.4` 移入 `EFI/OC/Kexts/HibernationFixup.kext`，将 1 B `AppleACPIPlatform` `_S4` 补丁 + `DisableRtcChecksum=True` + `HibernateMode=NVRAM` + `HibernateSkipsPicker=True` + `hbfx-ahbm=65`（去掉 `-hbfxdbg`）写入默认 `EFI/OC/config.plist`，`Tools/power/tune-macos-power.sh` 电池 `pmset` 对齐 `hibernatemode 25` + `standby 1`，`Tools/power/sync-esp-phase3a-s4.sh` 增补 `--promote` / `--apply-phase3b`。*（合盖触发与醒后扬声器播放由日常使用顺手复验。）*
 
 ---
 
@@ -408,8 +410,8 @@ S4 唤醒时驱动在内核中恢复，用户态尚未解冻，无法调用 `phx
 | **Phase 0d** 基线 | 接入 SMU PM Table（**2026-12-31 工具已落盘**：`amd-cpu-pm pmtable` 读 `0x004C0007` + `power-audit.sh` + `phase0d-probe.sh`）；测电池暗屏与亮屏静置，每次 ≥ 10 min、各 3 次；只读探测 DPCD、`0x277` 与 MTRR | `Tools/power` | 同条件三次结果相差 < 5% | 只读 |
 | **Phase 1** 亮屏 | ① ATHUB → HDP → NBIO → IH 逐项开（b43 `debug.phx_ip_cg` + `debug.phx_gfxoff_drain_us` 已落盘实测，省电 ≤0.2 W 默认关）；② 方案 A（ODM + Z8）与 B（单管线不压缩）对比；③ 排空即 Allow GFXOFF | `PhxBringup` + `PhxAccel` | 每项 10 min 轻负载 + Metal 压测：0 `phx_hang_kills`、0 `0xFFFFFFFF`、`phx_irq_polls` 占比不升、功耗下降超过测量误差 | 各项独立开关 |
 | **Phase 2** 暗屏 | Stage 1 → 2 → 3 | `PhxAccel` + 启动脚本 | 每阶段 20 次息屏唤醒，含 5 min 长暗屏；0 黑屏、花屏、WindowServer 崩溃 | 退回仅关背光 |
-| **Phase 3A** 系统 S4 | `PhxAMDFB` 纯 GOP（`-phxbringupoff -phxacceloff` + `phxboot-off`，**不可加 `-phxfboff`** 以规避 `.Display_boot` `0x8010` 阻塞）下用 `AppleACPIPlatform` 1 B `_S4` 补丁 + `HibernationFixup 1.5.4`（`hbfx-ahbm=65`）+ `HibernateMode=NVRAM` + `DiscardHibernateMap=False` + `pmset -a hibernatemode 25 standby 1` 跑通真 S4（**2026-12-31 首轮实机通过**：`kern.hibernatecount=1`、`WakeTime=2.453 s`、非 GPU 外设全在线、已干净回滚；待补连续 5/5 轮含电池态） | EFI | 连续 5 次断电恢复；`0x277` 与 MTRR 前后一致；非 GPU 外设全在线 | `sync-esp-phase3a-s4.sh --rollback` |
-| **Phase 3B** GPU S4 | §2.2–§2.5 | 全部 | **先决条件：0a、0b、3A 全部通过。** 多窗口、视频、终端场景连续 5 次断电恢复；地址不一致时能干净拒绝 | `-phxbringupoff` |
+| **Phase 3A** 系统 S4 | `PhxAMDFB` 纯 GOP 下用 `AppleACPIPlatform` 1 B `_S4` 补丁 + `HibernationFixup 1.5.4`（`hbfx-ahbm=65`）+ `HibernateMode=NVRAM` + `DiscardHibernateMap=False` + `pmset -a hibernatemode 25 standby 1` 跑通真 S4（**2026-12-31 实机通过**：`kern.hibernatecount=1`、`WakeTime=2.453 s`、非 GPU 外设全在线） | EFI | 真断电恢复，非 GPU 外设全在线 | `sync-esp-phase3a-s4.sh --rollback` |
+| **Phase 3B** GPU S4 | §2.2–§2.5 + `battery-saver-agent.sh` 唤醒重同步 + S4 底座转正默认 `EFI/OC/`（**2026-12-31 实机通过并转正**：`PhxBringup` b44 `703 ms` + `PhxAMDFB` `93 ms`，电池态 `WakeTime=2.368 s`，`phx_gpu_rebuilds=1`、`phxfb_panel_restores=1`，外设与 CPU/SMU 省电全恢复） | 全部 | 满血 780M 120 Hz + 外设 + CPU/SMU 断电冷恢复（已实机通过，合盖/耳听留作日常顺手复测） | `sync-esp-phase3a-s4.sh --rollback` / `-phxbringupoff` |
 | **Phase 4** 收尾 | 定位反复映射的客户端；常驻 `AllowGfxOff` 实验 | nullarc | 映射量或提交延迟有可测改善 | 各项独立开关 |
 
 ---

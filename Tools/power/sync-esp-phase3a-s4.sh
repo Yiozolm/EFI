@@ -1,31 +1,41 @@
 #!/bin/sh
-# Safe, SMBIOS-preserving staged Phase 3A (Bare-GOP macOS Tahoe S4 Hibernation) ESP sync & rollback script
+# Safe, SMBIOS-preserving staged Phase 3A / Phase 3B (macOS Tahoe S4 Hibernation) ESP sync & rollback script
 # for Redmi Book Pro 15 2023 (AMD Ryzen 7 7840HS / Phoenix, BIOS XMCC2209, OpenCore 1.0.8).
 #
-# Phase 3A isolates the non-GPU S4 hibernation stack using PhxAMDFB in pure UEFI GOP mode
-# (-phxbringupoff -phxacceloff + /Users/Shared/gpu/phxboot-off; NO -phxfboff because Apple's
-# bare IONDRVFramebuffer/.Display_boot hardcodes kIOPMPreventSystemSleep=0x8010 in initForPM):
+# Modes:
+#   - Phase 3A (--apply / --discard-map-true): isolates the non-GPU S4 hibernation stack using PhxAMDFB
+#     in pure UEFI GOP mode (-phxbringupoff -phxacceloff + /Users/Shared/gpu/phxboot-off; NO -phxfboff
+#     because Apple's bare IONDRVFramebuffer/.Display_boot hardcodes kIOPMPreventSystemSleep=0x8010).
+#   - Promote (--promote): installs the production S4 base into live ESP (hbfx-ahbm=65 only;
+#     strips -hbfxdbg, -phxbringupoff, -phxacceloff, -phxfboff) matching promoted repo EFI/OC/.
+#   - Phase 3B (--apply-phase3b / --discard-map-true-phase3b): installs the exact same S4 base WITHOUT
+#     disabling GPU drivers (hbfx-ahbm=65 -hbfxdbg; strips -phxbringupoff -phxacceloff -phxfboff)
+#     for full Radeon 780M 120 Hz M2 S4 testing with PhxBringup b44 + PhxAMDFB cold panel restore.
+#
+# Common ESP S4 base applied by Promote, Phase 3A, and Phase 3B:
 #   1. Installs verified official HibernationFixup 1.5.4 (RELEASE) right after Lilu.kext (MinKernel=25.0.0)
 #   2. Adds 1-byte com.apple.driver.AppleACPIPlatform _S4 patch (shrb $3 -> $4 in resolveSystemStateSupport;
 #      avoids injecting a fake _S3 method into ACPI)
 #   3. Enables Kernel->Quirks->DisableRtcChecksum=True, Misc->Boot->HibernateMode=NVRAM, HibernateSkipsPicker=True
-#   4. Keeps Booter->Quirks->DiscardHibernateMap=False initially (--discard-map-true switches to True on handoff panic)
-#   5. Appends Phase 3A boot-args: hbfx-ahbm=65 -hbfxdbg -phxbringupoff -phxacceloff (drops -phxfboff)
+#   4. Keeps Booter->Quirks->DiscardHibernateMap=False initially (--discard-map-true* switches to True on handoff panic)
 #
-# Leaves PlatformInfo (SMBIOS), DeviceProperties (GPP6/WLAN L1.2), ACPI, PhxBringup.kext (b43),
+# Leaves PlatformInfo (SMBIOS), DeviceProperties (GPP6/WLAN L1.2), ACPI, PhxBringup.kext (b44),
 # and all other NVRAM keys byte-for-byte untouched. Always keep a fallback USB EFI ready.
 #
 # Usage:
-#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --apply            # Stage Phase 3A (DiscardHibernateMap=False)
-#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --discard-map-true # Fallback if boot.efi->XNU handoff panics
-#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback         # Cleanly revert Phase 3A on live ESP
-#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --status           # Read-only Phase 3A status on live ESP (no SMBIOS)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --promote                 # Production S4 (Full 780M 120 Hz, hbfx-ahbm=65, no -hbfxdbg)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --apply                   # Stage Phase 3A (Bare-GOP, DiscardHibernateMap=False)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --discard-map-true        # Phase 3A fallback (DiscardHibernateMap=True)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --apply-phase3b           # Stage Phase 3B (Full 780M 120 Hz + -hbfxdbg)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --discard-map-true-phase3b # Phase 3B fallback (DiscardHibernateMap=True)
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback                # Cleanly revert S4 base on live ESP
+#   sudo sh Tools/power/sync-esp-phase3a-s4.sh --status                  # Read-only S4 status on live ESP (no SMBIOS)
 #   sh Tools/power/sync-esp-phase3a-s4.sh --test-file <plist> <mode>
 set -eu
 export COPYFILE_DISABLE=1
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-HBFX_SRC="$SCRIPT_DIR/phase3a/HibernationFixup.kext"
+HBFX_SRC="$SCRIPT_DIR/../../EFI/OC/Kexts/HibernationFixup.kext"
 HBFX_EXPECTED_BIN_SHA256="b188829df4a24da1122e843bc1c7442681742bb42a34120226d692dbd4294630"
 HBFX_EXPECTED_TREE_SHA256="879788603909a1055689c65ff697b986760b0ff25539b1b28b5c03ccdf156c79"
 
@@ -42,9 +52,9 @@ else
 fi
 
 case "$MODE" in
-  --apply|--discard-map-true|--rollback|--status) ;;
+  --promote|--apply|--discard-map-true|--apply-phase3b|--discard-map-true-phase3b|--rollback|--status) ;;
   *)
-    echo "Usage: sudo sh $0 --apply | --discard-map-true | --rollback | --status" >&2
+    echo "Usage: sudo sh $0 --promote | --apply | --discard-map-true | --apply-phase3b | --discard-map-true-phase3b | --rollback | --status" >&2
     echo "       sh $0 --test-file <copy-of-config.plist> <mode>" >&2
     exit 1
     ;;
@@ -88,8 +98,11 @@ HBFX_BUNDLE = "HibernationFixup.kext"
 ACPI_PATCH_ID = "com.apple.driver.AppleACPIPlatform"
 ACPI_FIND = bytes.fromhex("89c1c0e90380e101a8010fb6c9ba010000000f44d1")
 ACPI_REPLACE = bytes.fromhex("89c1c0e90480e101a8010fb6c9ba010000000f44d1")
-ACPI_COMMENT = "Phase3A | AppleACPIPlatform | Allow S4 sleep without fake _S3 (shrb $3 -> $4 in resolveSystemStateSupport) | 26.x"
-PHASE3A_ARGS = ["hbfx-ahbm=65", "-hbfxdbg", "-phxbringupoff", "-phxacceloff"]
+ACPI_COMMENT = "ACPI S4 | AppleACPIPlatform | Allow S4 sleep without fake _S3 (shrb $3 -> $4 in resolveSystemStateSupport) | 26.x"
+PROMOTE_ARGS = ["hbfx-ahbm=65"]
+PHASE3B_ARGS = ["hbfx-ahbm=65", "-hbfxdbg"]
+PHASE3A_ONLY_ARGS = ["-phxbringupoff", "-phxacceloff"]
+PHASE3A_ARGS = PHASE3B_ARGS + PHASE3A_ONLY_ARGS
 PHASE3A_LEGACY_STRIP = {"-phxfboff"}
 
 def section_hash(obj):
@@ -139,12 +152,14 @@ add_7c43 = cfg.setdefault("NVRAM", {}).setdefault("Add", {}).setdefault(APPLE_BO
 
 cur_tokens = add_7c43.get("boot-args", "").split()
 
-if mode in ("--apply", "--discard-map-true"):
+if mode in ("--promote", "--apply", "--discard-map-true", "--apply-phase3b", "--discard-map-true-phase3b"):
+    is_promote = mode == "--promote"
+    is_phase3b = mode in ("--apply-phase3b", "--discard-map-true-phase3b")
     # 1. Insert/update HibernationFixup.kext immediately after Lilu.kext
     hbfx_entry = {
         "Arch": "x86_64",
         "BundlePath": HBFX_BUNDLE,
-        "Comment": "HibernationFixup 1.5.4 (RELEASE) - Phase 3A S4 NVRAM RTC persistence & PCIe dehibernate fix (hbfx-ahbm=65; off: -hbfxoff)",
+        "Comment": "HibernationFixup 1.5.4 (RELEASE) - ACPI S4 NVRAM RTC persistence & PCIe dehibernate fix (hbfx-ahbm=65; off: -hbfxoff)",
         "Enabled": True,
         "ExecutablePath": "Contents/MacOS/HibernationFixup",
         "MaxKernel": "",
@@ -183,11 +198,20 @@ if mode in ("--apply", "--discard-map-true"):
     kq["DisableRtcChecksum"] = True
     mb["HibernateMode"] = "NVRAM"
     mb["HibernateSkipsPicker"] = True
-    bq["DiscardHibernateMap"] = (mode == "--discard-map-true")
+    bq["DiscardHibernateMap"] = mode in ("--discard-map-true", "--discard-map-true-phase3b")
 
-    # 4. Append Phase 3A boot-args idempotently (and strip legacy -phxfboff if present)
-    cur_tokens = [t for t in cur_tokens if t not in PHASE3A_LEGACY_STRIP]
-    for tok in PHASE3A_ARGS:
+    # 4. Append S4 boot-args idempotently (--promote drops -hbfxdbg and GPU-disable flags)
+    if is_promote:
+        strip_set = PHASE3A_LEGACY_STRIP | set(PHASE3A_ONLY_ARGS) | {"-hbfxdbg"}
+        want_args = PROMOTE_ARGS
+    elif is_phase3b:
+        strip_set = PHASE3A_LEGACY_STRIP | set(PHASE3A_ONLY_ARGS)
+        want_args = PHASE3B_ARGS
+    else:
+        strip_set = PHASE3A_LEGACY_STRIP
+        want_args = PHASE3A_ARGS
+    cur_tokens = [t for t in cur_tokens if t not in strip_set]
+    for tok in want_args:
         if tok not in cur_tokens:
             cur_tokens.append(tok)
     add_7c43["boot-args"] = " ".join(cur_tokens)
@@ -234,10 +258,12 @@ PY
 }
 
 if [ -n "$TEST_FILE" ]; then
-  if [ "$MODE" = "--apply" ] || [ "$MODE" = "--discard-map-true" ]; then
-    verify_hbfx_bundle "$HBFX_SRC"
-    echo "Verified staged HibernationFixup 1.5.4 RELEASE bundle checksum."
-  fi
+  case "$MODE" in
+    --promote|--apply|--discard-map-true|--apply-phase3b|--discard-map-true-phase3b)
+      verify_hbfx_bundle "$HBFX_SRC"
+      echo "Verified staged HibernationFixup 1.5.4 RELEASE bundle checksum."
+      ;;
+  esac
   patch_plist "$TEST_FILE" "$MODE"
   exit 0
 fi
@@ -247,9 +273,11 @@ if [ "$(id -u)" -ne 0 ]; then
   exit 1
 fi
 
-if [ "$MODE" = "--apply" ] || [ "$MODE" = "--discard-map-true" ]; then
-  verify_hbfx_bundle "$HBFX_SRC"
-fi
+case "$MODE" in
+  --promote|--apply|--discard-map-true|--apply-phase3b|--discard-map-true-phase3b)
+    verify_hbfx_bundle "$HBFX_SRC"
+    ;;
+esac
 
 ESP_DEV="disk0s1"
 WAS_MOUNTED=0
@@ -312,26 +340,45 @@ chmod 600 "$BAK/config.plist"
 chown -R "$REAL_USER" "$BAK" 2>/dev/null || true
 echo "Backed up live ESP config.plist to: $BAK/config.plist (mode 600)"
 
-if [ "$MODE" = "--apply" ] || [ "$MODE" = "--discard-map-true" ]; then
-  rm -rf "${ESP_HBFX}.tmp"
-  cp -RX "$HBFX_SRC" "${ESP_HBFX}.tmp"
-  verify_hbfx_bundle "${ESP_HBFX}.tmp"
-  rm -rf "$ESP_HBFX"
-  mv "${ESP_HBFX}.tmp" "$ESP_HBFX"
-  verify_hbfx_bundle "$ESP_HBFX"
-  echo "Installed & checksum-verified HibernationFixup.kext 1.5.4 on ESP."
-  patch_plist "$ESP_CFG" "$MODE"
-  sync
-  echo ""
-  echo "DONE ($MODE). Next steps for Phase 3A Bare-GOP S4 test:"
-  echo "  1. Pause phxboot.sh cleanly:  sudo touch /Users/Shared/gpu/phxboot-off"
-  echo "  2. Reboot into bare GOP (fallback USB EFI ready)."
-  echo "  3. Verify HibernationFixup loaded & Phx* NOT loaded, save pmset, then test S4."
-  echo "  Rollback anytime: sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback && sudo rm -f /Users/Shared/gpu/phxboot-off"
-elif [ "$MODE" = "--rollback" ]; then
-  patch_plist "$ESP_CFG" --rollback
-  rm -rf "$ESP_HBFX" "${ESP_HBFX}.tmp"
-  sync
-  echo "Removed HibernationFixup.kext from ESP and restored baseline config.plist."
-  echo "Remember to re-enable 780M boot if paused: sudo rm -f /Users/Shared/gpu/phxboot-off"
-fi
+case "$MODE" in
+  --promote|--apply|--discard-map-true|--apply-phase3b|--discard-map-true-phase3b)
+    rm -rf "${ESP_HBFX}.tmp"
+    cp -RX "$HBFX_SRC" "${ESP_HBFX}.tmp"
+    verify_hbfx_bundle "${ESP_HBFX}.tmp"
+    rm -rf "$ESP_HBFX"
+    mv "${ESP_HBFX}.tmp" "$ESP_HBFX"
+    verify_hbfx_bundle "$ESP_HBFX"
+    echo "Installed & checksum-verified HibernationFixup.kext 1.5.4 on ESP."
+    patch_plist "$ESP_CFG" "$MODE"
+    sync
+    echo ""
+    case "$MODE" in
+      --promote)
+        echo "DONE (--promote). Production ACPI S4 base installed on ESP (hbfx-ahbm=65, no -hbfxdbg)."
+        echo "Takes effect cleanly on next reboot (no urgent reboot required if already on Phase 3B)."
+        echo "Emergency rollback anytime: sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback"
+        ;;
+      --apply-phase3b|--discard-map-true-phase3b)
+        echo "DONE ($MODE). Next steps for Phase 3B Full 780M 120 Hz S4 test:"
+        echo "  1. Ensure /Users/Shared/gpu/phxboot-off is ABSENT and phxboot-kernel is PRESENT."
+        echo "  2. Reboot into full 780M 120 Hz M2 (fallback USB EFI ready)."
+        echo "  3. Set pmset -a hibernatemode 25 standby 1 and test S4 sleep/wake."
+        echo "  Rollback anytime: sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback"
+        ;;
+      *)
+        echo "DONE ($MODE). Next steps for Phase 3A Bare-GOP S4 test:"
+        echo "  1. Pause phxboot.sh cleanly:  sudo touch /Users/Shared/gpu/phxboot-off"
+        echo "  2. Reboot into bare GOP (fallback USB EFI ready)."
+        echo "  3. Verify HibernationFixup loaded & Phx* NOT loaded, save pmset, then test S4."
+        echo "  Rollback anytime: sudo sh Tools/power/sync-esp-phase3a-s4.sh --rollback && sudo rm -f /Users/Shared/gpu/phxboot-off"
+        ;;
+    esac
+    ;;
+  --rollback)
+    patch_plist "$ESP_CFG" --rollback
+    rm -rf "$ESP_HBFX" "${ESP_HBFX}.tmp"
+    sync
+    echo "Removed HibernationFixup.kext from ESP and restored baseline config.plist."
+    echo "Remember to re-enable 780M boot if paused: sudo rm -f /Users/Shared/gpu/phxboot-off"
+    ;;
+esac
