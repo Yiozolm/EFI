@@ -27,7 +27,7 @@
   - 在 macOS 上 `_STA = 0` 会隐藏 ACPI 节点，导致 `IOPCIFamily` 直接按原始 PCI 枚举、**完全不执行 `_DSM (#disabled)`**（实测 `2:0:0` 和 `4:0:7` 的 `acpi-path` 为空、`IOName` 仍是原始 ID；而未设 `_STA=0` 的 `HDAU`/`XHC1`/`ACP`/`XHC4` 均已正常变为 `#disabled`）。
   - 外置 PCIe 读卡器链路 `GPP7@2,3` → `pci10ec,525a@0`（Gen2×1）当前无驱动、无 `pci-aspm-default`、长期停留在 D0（`CurrentPowerState=2`），会阻碍 SoC 深睡。
 - **待办（路线 A/B 二选一）**：
-  - [ ] **路线 A（继续禁用，纯省电）**：删掉 `SSDT-PCI-PM.dsl` 中 `GPP7.DEV0` 和 `GP17.MP2C` 的 `_STA=0`（只保留 `_DSM (#disabled)`），用 `iasl` 重编译 `SSDT-PCI-PM.aml`；同时测试在 `config.plist` 为 `PciRoot(0x1)/Pci(0x2,0x3)` 及下属 `Pci(0x0,0x0)` 注入 `pci-aspm-default = <02000000>`（或排查 ACPI `_PS3` / D3hot）。
+  - *(不采用，已走路线 B)* ~~路线 A（继续禁用，纯省电）~~：删掉 `SSDT-PCI-PM.dsl` 中 `GPP7.DEV0` 和 `GP17.MP2C` 的 `_STA=0`（只保留 `_DSM (#disabled)`），用 `iasl` 重编译 `SSDT-PCI-PM.aml`；同时测试在 `config.plist` 为 `PciRoot(0x1)/Pci(0x2,0x3)` 及下属 `Pci(0x0,0x0)` 注入 `pci-aspm-default = <02000000>`（或排查 ACPI `_PS3` / D3hot）。
   - [x] **路线 B（恢复 SD 卡槽功能 + 正常电源管理）**：已从 `SSDT-PCI-PM.dsl` 解除 `GPP7.DEV0` 屏蔽并重编译 `.aml`，升级 `RealtekCardReader.kext` 至 v0.9.8 RELEASE（含 Tahoe 适配与 idle ASPM/LTR/L1SS 修复）、新增 `RealtekCardReaderFriend.kext` v1.0.5 RELEASE，并为 `PciRoot(0x1)/Pci(0x2,0x3)` 及下属 `Pci(0x0,0x0)` 注入 `pci-aspm-default = <02000000>`。已同步 ESP 重启实测：`DEV0@0` 恢复 `acpi-path` 与 `acpi-pci-pm=Yes`，两款 kext 正常加载（`17 ms` 挂载完整存储栈），`SPCardReaderDataType` 原生识别为 Built in SD Card Reader（BIOS `GPP7` 根端口 `LCap` 未开 ASPM，由 `RealtekCardReader` v0.9.8 自身管理 idle/CLKREQ/D3 delink）；待后续手头有 SD 卡时补测物理读写与热插拔（`GP17.MP2C` 的 `_STA=0` 暂保留不动以便单子系统隔离验证）。
 - **验证方式**：
   ```bash
@@ -87,7 +87,7 @@
     - 将备用 `itlwm.kext`（15 MB）、`NullEthernet.kext`、`SSDT-RMNE.{aml,dsl}` 移至 `Tools/backup/` 并同步适配 `Tools/apply-airportitlwm-tahoe.py --revert`。
     - 删除未使用的 `EFI/OC/Resources/`（3.6 MB，保持 `PickerMode=Builtin`）、`HoRNDIS.kext`、废弃/孤立 kext（`NootedRed`、`AppleALC`、`Rtl89Driver`、`SMCLightSensor`、`USBPorts`、`UTBDefault`）、废弃/孤立 ACPI（`SSDT-PLUG-ALT`、`SSDT-CPUR.hex`、`SSDT-Disable_Network_GPP6`、`SSDT-PNLF`）及 `.DS_Store`。
     - 从 `boot-args` 移除重复的 `revpatch=cpuname,sbvmm`（保留 `NVRAM 4D1FDA02:revpatch = sbvmm,cpuname` 及 `Delete` 项）。
-  - [ ] （单独隔离测试）另行测试 `Kernel → Quirks → LapicKernelPanic = False`（保留回退 U 盘）。
+  - [x] （单独隔离测试 / 2026-12-31 重启实测通过）`Kernel → Quirks → LapicKernelPanic = False` 已同步实机 ESP 与仓库 `EFI/OC/config.plist`：一次正常启动，`hw.ncpu = 16` / `hw.physicalcpu = 8`（`cpu 0..15` LAPIC ID `0x00..0x0F` 全核上线）、内核日志 0 LAPIC/NMI 异常，`HibernationFixup 1.5.4` + `PhxBringup` b44 + `PhxAccel` 120 Hz Zero-Copy 全正常。
 - **验证结果（2026-12-30 重启实测通过）**：
   - `nvram 4D1FDA02:opencore-version` = **`REL-108-2026-09-27`**（已由 `DBG-108` 切换为 `RELEASE`）。
   - `boot-args` 已去除重复的 `revpatch=`；`4D1FDA02:revpatch = sbvmm,cpuname` 与 `machdep.cpu.brand_string`（`AMD Ryzen 7 7840HS w/ Radeon 780M Graphics`）正常生效。
