@@ -90,17 +90,30 @@ section "Kexts & Hardware Power States (GPU / EC / NVMe / Touchpad / USB / Wi-Fi
 kmutil showloaded --list-only 2>/dev/null | grep -Ei 'ECEnabler|SMCBattery|PhxBringup|PhxAccel|NVMeFix|VoodooI2C|VoodooGPIO|AirportItlwm|itlwm|XHCILagFix|ForgedInvariant|AppleALC|Realtek|AMDRyzen|SMCAMDProcessor' || true
 echo "-- PhxBringup properties --"
 ioreg -r -c PhxBringup -d 1 2>/dev/null | grep -E '"(phx-build|phx-debug|phx-fb-size|phx-topology-cu|IOPowerManagement)"' || echo "PhxBringup not loaded"
+echo "-- PhxBringup / PhxAccel sysctl telemetry --"
+sysctl debug.phx_gfxoff debug.phx_gfxoff_delay_ms debug.phx_gfxoff_active debug.phx_gfxoff_entries debug.phx_gfxoff_exits \
+       debug.phx_cgpg debug.phx_wait_spin_us debug.phx_fence_irq debug.phx_irq_count debug.phx_irq_wakeups debug.phx_irq_polls debug.phx_irq_overflows \
+       debug.phx_hang_kills debug.phxfb_drr debug.phxfb_drr_min_hz debug.phxfb_drr_max_hz debug.phxfb_drr_cur_hz \
+       debug.phxfb_dcn_pg debug.phxfb_vbl_staged debug.phxfb_vbl_slot1_idle_hz debug.phxfb_vbl_en_mask \
+       debug.phxfb_zerocopy debug.phxfb_zc_state debug.phxfb_zc_fallbacks 2>/dev/null || true
 if [[ "$EUID" -eq 0 && -x /Users/Shared/gpu/phxctl/phxctl ]]; then
   echo "-- Radeon 780M SMU / GC 11.0.1 Clock Gating / Tctl --"
   /Users/Shared/gpu/phxctl/phxctl smu 0x17 0 2>/dev/null | tail -n 1 || true
   /Users/Shared/gpu/phxctl/phxctl smu 0x18 0 2>/dev/null | tail -n 1 || true
   /Users/Shared/gpu/phxctl/phxctl regs 0x16600 0xec48 0xee6b 2>/dev/null || true
-  sysctl debug.phxfb_vbl_staged debug.phx_hang_kills 2>/dev/null || true
 fi
 if [[ -x /usr/local/libexec/redmibook-amd-cpu-pm ]]; then
   echo "-- AMDRyzenCPUPowerManagement (CC6 / CPPC / Package Power) --"
   /usr/local/libexec/redmibook-amd-cpu-pm status 2>/dev/null || echo "AMDRyzenCPUPowerManagement not loaded"
+  echo "-- Phoenix SMU PM Table (Per-Domain Power / Clocks / Core CC6) --"
+  /usr/local/libexec/redmibook-amd-cpu-pm pmtable 2>/dev/null || echo "pmtable subcommand unavailable (re-run tune-macos-power.sh --apply to rebuild redmibook-amd-cpu-pm)"
 fi
+echo "-- External PCIe PM (GPP6/WLAN & GPP8/NVME) --"
+ioreg -r -c IOPCIDevice -d 1 -w 0 2>/dev/null | awk '
+  /\+-o (GPP6|GPP7|GPP8|WLAN|NVME|DEV0)@/ { show=1; print; next }
+  show && /\+-o / { show=0 }
+  show && /"(pci-aspm-default|pci-max-latency|pci-l1pm-control|pci-l1ss-enable|IOPowerManagement)"/ { print }
+' || true
 echo "-- NVMeFix / APST --"
 ioreg -r -c IONVMeController -d 2 2>/dev/null | grep -Ei 'APST|Autonomous|Power State|CurrentPowerState|Model' | head -n 20 || true
 echo "-- USB Controllers (XHC0/1/3/4) Power States --"

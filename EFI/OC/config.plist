@@ -361,28 +361,30 @@
 			<dict>
 				<key>pci-aspm-default</key>
 				<data>
-				AgAAAA==
+				AgEAAA==
+				</data>
+				<key>pci-l1pm-control</key>
+				<data>
+				Dx4AQXkAAAA=
+				</data>
+				<key>pci-max-latency</key>
+				<data>
+				AxADEA==
 				</data>
 			</dict>
 			<key>PciRoot(0x1)/Pci(0x2,0x2)/Pci(0x0,0x0)</key>
 			<dict>
 				<key>pci-aspm-default</key>
 				<data>
-				AgAAAA==
+				AgEAAA==
 				</data>
-			</dict>
-			<key>PciRoot(0x1)/Pci(0x2,0x3)</key>
-			<dict>
-				<key>pci-aspm-default</key>
+				<key>pci-l1pm-control</key>
 				<data>
-				AgAAAA==
+				DwAAQXkAAAA=
 				</data>
-			</dict>
-			<key>PciRoot(0x1)/Pci(0x2,0x3)/Pci(0x0,0x0)</key>
-			<dict>
-				<key>pci-aspm-default</key>
+				<key>pci-max-latency</key>
 				<data>
-				AgAAAA==
+				AxADEA==
 				</data>
 			</dict>
 			<key>PciRoot(0x1)/Pci(0x2,0x4)</key>
