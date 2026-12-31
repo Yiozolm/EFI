@@ -541,7 +541,7 @@
 				<key>BundlePath</key>
 				<string>PhxBringup.kext</string>
 				<key>Comment</key>
-				<string>nullarc GPU bring-up - PhxBringup.kext built from nullarc redmibook-15bf branch, build 43 (Tahoe only)</string>
+				<string>nullarc GPU bring-up - PhxBringup.kext built from nullarc redmibook-15bf branch, build 44 (Tahoe only)</string>
 				<key>Enabled</key>
 				<true/>
 				<key>ExecutablePath</key>
