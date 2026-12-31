@@ -191,7 +191,7 @@
     - `OpenCore` `ExtendBTFeatureFlags` 目标符号 `IOBluetoothHostController/HCIController::SetControllerFeatureFlags` 在 Tahoe `BootKernelExtensions.kc` 已不存在（USB 蓝牙栈已迁入用户态 `bluetoothd`，仅残留 `IOBluetoothDevice::setDeviceSupportedFeature`），开启收益极低。
     - 仓库现装 `BlueToolFixup.kext` 2.7.6（`kgp-macPro`）内置 `KGPBLE` Intel AX/BE BLE 扩展广播补丁，**7/7 处特征字节全部精确命中本机 `/usr/sbin/bluetoothd`（`x86_64` slice）**，目前因未加 **`-kgpble`** 而关闭（社区偶有启动卡顿/黑屏个例，需单独留 U 盘验证）。
     - **架构上限**：`AirportItlwm` 的 AWDL IOCTL 仅为软件存根（`awdl0` 收包恒为 `0`），因此 `-kgpble` 仅有望改善 **BLE + iCloud/LAN 类接力**（Handoff、通用剪贴板、即时热点/AirDrop BLE 发现），**无法支持真 AWDL 功能**（AirDrop 传文件、无线 Sidecar/通用控制/连续互通相机、Apple Watch 自动解锁）。
-    - `Tools/power/tune-macos-power.sh` 仅调了 `pmset -b`，AC 模式仍为 `womp=1` / `powernap=1` / `proximitywake=1` / `tcpkeepalive=1`（导致插电时 `en0` 持 `MAGICWAKE`）。
+    - `Tools/power/tune-macos-power.sh` 仅管理 `pmset -b`，实机 AC 侧已于 S4 推进阶段同步清零 `womp=0` / `powernap=0` / `proximitywake=0` / `tcpkeepalive=0` / `networkoversleep=0`（`ifconfig en0` 已无 `MAGICWAKE`）。
   - **CPU 温控功耗墙 & 风扇监控**：
     - 实机 `/usr/local/libexec/redmibook-amd-cpu-pm status` 报告 `caps = 0x3c02`，反汇编 selector 62 确认支持：**移动 APU STAPM / Slow PPT / Fast PPT 写入**（bit 1，`setPowerLimits` sel 41）、SMU PMTable（bit 10）、CC6（bit 11）、CPPC/EPP/PerfLimits（bit 12+13），另支持 MSR `0xC0010015` bit 25 软关睿频（`setCPBState` sel 12 / `getCPBState` sel 19）；桌面 PBO/cHTC/CO 均不支持。
     - 实时 SMC `FNum = 0`；`AMDRyzenCPUPowerManagement::findBoardEC()` 仅支持台式机 SuperIO 与华硕水冷主板 EC；原厂 `EC0.ERAM` 虽有 9 路温度 `TSR0..TSR8`（`TSR1` → `TZ01._TMP`，`TSR4` 机身超 `60°C` 触发 `_Q9C` 限 `5W`），但未暴露风扇 RPM 寄存器（`SSDT-9` `APX7` 写死 `0xFFFFFFFF`），需通过 `SSDT-5` `WMID.WMAA`（`MIFS` SMI `0xD0`，对应 Linux `bitland-mifs-wmi`）读取，macOS 无现成驱动，**工程量大/ROI 低，暂缓**。
@@ -208,7 +208,8 @@
   - [x] **[高 ROI] 停用并清理假光感 `SSDT-ALS0.{aml,dsl}`**：A/B 重启实测通过，已从仓库 `config.plist` 与 `EFI/OC/ACPI/` 彻底移除：
     - `ALS0` 节点已消失、`AppleSMCLMU` 不再加载（省去 `85 ms` 无用驱动挂载），`BrightnessKeys` 与 `PhxAccel` 正常，`CycleCount = 72` 无回退；亮度快捷键、控制中心滑块与息屏唤醒均正常。
     - 对照停用前后两次开机 `corebrightnessd` 日志完全一致（均报 `Found 0 useful devices: ()` / `color ALS unavailable`）；同时确认重启后亮度回 100% 属 `PhxAccel`（`PhxBacklight`）尚未读写 NVRAM `backlight-level` 的既有行为，与 `SSDT-ALS0` 无关（后续如需跨重启记忆亮度，归口 `nullarc` 侧补 `backlight-level`）。
-  - [ ] **[中 ROI / 按需] 蓝牙 BLE Continuity 测试 & AC `pmset` 精简**：单步在 `boot-args` 加入 **`-kgpble`**（备回退 U 盘）实测与 iPhone/iPad 的 Handoff / 通用剪贴板；按需关闭 AC 模式下 `pmset -c womp 0 powernap 0`（视 Handoff 测试情况决定 `proximitywake`）。
+  - [x] **[已完成核实] AC `pmset` 精简**：实机 `pmset -g custom` 已确认插电侧 `womp=0`、`powernap=0`、`proximitywake=0`、`tcpkeepalive=0`、`networkoversleep=0`（与 S4 必需项 `hibernatemode=25` / `standby=1` 一致），`en0` 无 `MAGICWAKE`，无需额外调整。
+  - [ ] *(暂缓 / 按需)* **蓝牙 BLE 5.x 扩展广播（`-kgpble`）**：已离线核验 `BlueToolFixup` 2.7.6 `KGPBLE` 对 `8087:0032`（AX210）与 `25G342` `bluetoothd` 7/7 补丁唯一命中且与 `IntelBTPatcher` 2.5.3 零冲突；因手边无 Apple 设备（且后续计划使用的小米互联服务主要走标准局域网 Wi-Fi + 常规 BLE，无需实验性 `bluetoothd` 补丁），暂不启用，保留按需单测路径。
   - [ ] **[中 ROI / 按需] 键盘 Fn 键与 `Fn+K` 映射**：按需通过 `_Q24 → XQ24` 恢复 `Fn+K` 硬件三档切换（注意与 `Tools/power/battery-saver-agent.sh` 的 CPPC 策略协同），并为所需小米 Fn 键（截屏、小爱/AI、麦克风静音、触控板开关等）编写 `Notify(KBC0, 0x03xx/0x04xx)` SSDT 桥接。
   - [ ] **[中 ROI / 归口 `Tools/power/`] CPU `CPB` / `STAPM` 控温扩展**：按需在 `Tools/power/amd-cpu-pm.c` 接入 `setCPBState`（sel 12/19）与移动版 `setPowerLimits`（sel 41），与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐。
   - [ ] *(暂缓 / 低 ROI)* 真实 PD 适配器瓦数 / 电池温度（需魔改 `SMCBatteryManager`）与风扇 RPM 监控（需自写 `WMID.WMAA` → VirtualSMC 插件）。
