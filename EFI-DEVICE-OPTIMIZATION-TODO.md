@@ -210,6 +210,13 @@
     - 对照停用前后两次开机 `corebrightnessd` 日志完全一致（均报 `Found 0 useful devices: ()` / `color ALS unavailable`）；同时确认重启后亮度回 100% 属 `PhxAccel`（`PhxBacklight`）尚未读写 NVRAM `backlight-level` 的既有行为，与 `SSDT-ALS0` 无关（后续如需跨重启记忆亮度，归口 `nullarc` 侧补 `backlight-level`）。
   - [x] **[已完成核实] AC `pmset` 精简**：实机 `pmset -g custom` 已确认插电侧 `womp=0`、`powernap=0`、`proximitywake=0`、`tcpkeepalive=0`、`networkoversleep=0`（与 S4 必需项 `hibernatemode=25` / `standby=1` 一致），`en0` 无 `MAGICWAKE`，无需额外调整。
   - [ ] *(暂缓 / 按需)* **蓝牙 BLE 5.x 扩展广播（`-kgpble`）**：已离线核验 `BlueToolFixup` 2.7.6 `KGPBLE` 对 `8087:0032`（AX210）与 `25G342` `bluetoothd` 7/7 补丁唯一命中且与 `IntelBTPatcher` 2.5.3 零冲突；因手边无 Apple 设备（且后续计划使用的小米互联服务主要走标准局域网 Wi-Fi + 常规 BLE，无需实验性 `bluetoothd` 补丁），暂不启用，保留按需单测路径。
-  - [ ] **[中 ROI / 按需] 键盘 Fn 键与 `Fn+K` 映射**：按需通过 `_Q24 → XQ24` 恢复 `Fn+K` 硬件三档切换（注意与 `Tools/power/battery-saver-agent.sh` 的 CPPC 策略协同），并为所需小米 Fn 键（截屏、小爱/AI、麦克风静音、触控板开关等）编写 `Notify(KBC0, 0x03xx/0x04xx)` SSDT 桥接。
+  - [x] **[中 ROI / 已完成] 键盘 `Fn+K` 硬件三档性能切换恢复 + 原厂 BIOS `SVRP` 越界 Bug 修复（2026-12-31 重启实测通过）**：
+    - 新增 `EFI/OC/ACPI/SSDT-FN-KEYS.{dsl,aml}`（`577 B`，OEM Revision `0x00001001`，`iasl` 0 错 0 警 + `acpiexec -es` 28 张原厂表 Darwin / 非 Darwin 双分支仿真验证通过），并在 `config.plist` 新增两条唯一 DSDT 改名（`Count=1`、`TableSignature=DSDT`，`ocvalidate` 0 错）：
+      1. `_Q24 → XQ24`（`5F 51 32 34 00 → 58 51 32 34 00`）：Darwin 下 `_Q24` 同步补调 `WMID.EV20()` 轮换 `EC0.STNM` 后执行 `HPTC(STNM)` 下发 AMD Phoenix SMU 功耗墙，非 Darwin 原样委托 `XQ24()`。
+      2. `SVRP → XVRP`（`53 56 52 50 0B A0 → 58 56 52 50 0B A0`，避开 15 处调用点）：修复原厂 BIOS `EC0.SVRP` 将 17 字节载荷（3 条 5 B 记录 + 2 B 头）的 `SSZE` 误设为 `0x12` 导致 `\_SB.A032` 第 4 轮越界报错的固件缺陷（Darwin 下改为与 `SAPL` 一致的 `Buffer (0x11){}` + `SSZE = 0x11`，非 Darwin 原样委托 `XVRP()`）。
+    - **实机验证结果（原装 100W USB-PD 适配器 + `PhxAMDFB` `1600×1000@120Hz`）**：
+      - `Fn+K` 实测完整循环三档 `pmtable` 功耗墙：**均衡（`STNM=1`）`49.5W / 60.0W / 50.0W`** → **极速（`STNM=3`）`63.5W / 65.0W / 54.0W`（整机实跑 `54.24W`）** → **静谧（`STNM=2`）`15.0W / 35.0W / 30.0W`**。*（注：原厂 `HPTC` 仅在 `ADPW ≥ 100W` 或电池态解锁三档；实测部分 120W 手机充因标准 USB-PD 仅握手 ≤65W，硬件 EC 会按原厂保护逻辑落入 `HAC3` 40W/60W 固定档。）*
+      - 新版 `FNKEYS (00001001)` 与 `BATTBIX (00001000)` 正常同载，两次重启验收自开机起内核 `AppleACPIPlatform` 的 **`AE_AML_BUFFER_LIMIT` 报错彻底清零（`0` 条）**；F1–F5 / F10 / `Fn+Esc` 与 `AppleSmartBattery` 均无回退。
+      - *(其余 F6–F9 / F11 / F12 键位映射按需留待后续用 `Notify(KBC0, 0x03xx/0x04xx)` 扩展。)*
   - [ ] **[中 ROI / 归口 `Tools/power/`] CPU `CPB` / `STAPM` 控温扩展**：按需在 `Tools/power/amd-cpu-pm.c` 接入 `setCPBState`（sel 12/19）与移动版 `setPowerLimits`（sel 41），与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐。
   - [ ] *(暂缓 / 低 ROI)* 真实 PD 适配器瓦数 / 电池温度（需魔改 `SMCBatteryManager`）与风扇 RPM 监控（需自写 `WMID.WMAA` → VirtualSMC 插件）。
