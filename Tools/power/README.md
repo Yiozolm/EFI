@@ -8,14 +8,13 @@
    * 之前排障启动卡顿时关闭了它（后来确认真正根因是 AMD xHCI 中断，已由 `XHCILagFix.kext` 解决）。
    * 确保 `SMCBatteryManager` 能完整读取 EC 的 16-bit 电池字段，让 macOS `powerd` / `dasd` 准确识别 **Battery Power**（否则系统误以为一直插电，后台任务永不节电推迟）。
 2. **去除运行期调试日志开销（保留 `phxdebug=1`）**
-   * `boot-args` 移除了 `msgbuf=1048576`、`debug=0x100`、`keepsyms=1`、`-v`，保留 `revpatch=cpuname,sbvmm ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1`。
-   * **注意**：`phxdebug=1` **不可移除**——`PhxBringup.kext` 将所有 `phxctl`/`mesboot`/`bringup5.sh` GPU 启动与 SMU 调频接口都门控在 `phxdebug=1` 下，移除会导致 GPU 初始化失败（`0xe00002c7`）并触发 `phxboot.sh` 回退至固件帧缓冲。
-   * `Misc -> Debug -> AppleDebug = false`、`Target = 0`（关闭 OpenCore 写盘日志）。
-3. **ACPI 清理未驱动/空载 PCIe 端点 (`SSDT-PCI-PM.aml`)**
-   * 经本机 28 张 OEM ACPI 表（DSDT + SSDT-1..27）与实机 `IOACPIPlane` 逐项审计，`EFI/OC/ACPI/SSDT-PCI-PM.aml` 仅在 `_OSI("Darwin")` 下零冲突屏蔽 6 个无驱动或空载 PCIe 端点（Windows/Linux 不受影响）：
-     * `\_SB.PCI0.GPP7.DEV0`（Realtek RTS525A 读卡器 `10ec:525a`）与 `\_SB.PCI0.GP17.MP2C`（AMD Sensor Fusion Hub MP2 `1022:164a`）：无 OEM `_STA`/`_DSM`，注入 `_STA = 0` + `_DSM (#disabled)`。
-     * `\_SB.PCI0.GP17.XHC1`（`1022:15ba`）、`\_SB.PCI0.GP19.XHC4`（`1022:15c1`，均为 `UTBMap` 中 0 端口但原会卡在 `AppleUSBXHCIPCI` 100% ON 的 USB 控制器）、`\_SB.PCI0.GP17.HDAU`（AMD HDMI/DP 音频 `1002:1640`）与 `\_SB.PCI0.GP17.ACP`（AMD Audio CoProcessor `1022:15e2`）：因 OEM SSDT-21/22 已定义 `_STA` 且无 OEM `_DSM`，仅注入 `_DSM (#disabled)`（全部收口在 SSDT 中，无需额外写 `DeviceProperties`）。
-     * `GP17.AZAL` 未在 DSDT 中定义（仅在 OEM SSDT-22 中外部引用），刻意省略以防 `AE_NOT_FOUND`。
+   * `boot-args` 移除了 `msgbuf=1048576`、`debug=0x100`、`keepsyms=1`、`-v` 与重复的 `revpatch=`（保留在 NVRAM `4D1FDA02:revpatch`），当前为：`ipc_control_port_options=0 amfi=0x80 amfi_get_out_of_my_way=0x1 -amfipassbeta phxdebug=1 -itlwmhe -itlwmbf shdaid=21 hbfx-ahbm=65`。
+   * **注意**：`phxdebug=1` **不可移除**——`PhxBringup.kext` 将所有 `phxctl`/`mesboot`/`bringup5.sh` GPU 启动、S4 固件快照与 SMU 调频接口都门控在 `phxdebug=1` 下，移除会导致 GPU 初始化失败（`0xe00002c7`）并触发 `phxboot.sh` 回退至固件帧缓冲。
+   * `Misc -> Debug -> AppleDebug = false`、`Target = 0`（OpenCore 1.0.8 `RELEASE`，关闭写盘日志）。
+3. **ACPI 清理未驱动/空载 PCIe 端点 (`SSDT-PCI-PM.aml`) 与合盖 S4 休眠底座**
+   * 经本机 28 张 OEM ACPI 表与实机 `IOACPIPlane` 逐项审计，`EFI/OC/ACPI/SSDT-PCI-PM.aml` 仅在 `_OSI("Darwin")` + Apple `_DSM` UUID 校验下屏蔽 4 个无驱动或空载 PCIe 端点（`GP17.MP2C`、`GP19.XHC4`、`GP17.HDAU`、`GP17.ACP`；`GPP7.DEV0` 已恢复给 `RealtekCardReader` 0.9.8，`GP17.XHC1` 已配合 `XHCILagFix` 0.2.0 恢复内置摄像头）。
+   * 配合 `HibernationFixup.kext` 1.5.4（`hbfx-ahbm=65`）、1 字节 `AppleACPIPlatform` `_S4` 补丁、`PhxBringup` build 44 内核 GPU 冷重建与 `PhxAccel` 120 Hz 面板恢复，默认支持真硬件 **ACPI S4 休眠**（电池态唤醒 `~2.4 s`）。
+   * `GPP6/WLAN`（Intel AX210）已在 `DeviceProperties` 开启 `CLKREQ#` + LTR + 8 B **ASPM L1.2**（统一 `T_PON=150µs`）；`GPP8/NVME` 保持 ASPM L1。
 4. **集成 AMD Zen 4 Phoenix CPU 电源管理 (`AMDRyzenCPUPowerManagement.kext` 3.52.1 + `SMCAMDProcessor.kext` 3.52.1)**
    * 来自 `DrogaBox/ryzenstatus-utils v1.98.0`（支持 macOS 26 Tahoe 与 Phoenix 19h/74h APU，启动默认保持保守 `hlt`，与 `PhxBringup` 的 GPU BAR5 SMU 邮箱完全物理隔离）。
    * 配合 `Tools/power/amd-cpu-pm.c`（`/usr/local/libexec/redmibook-amd-cpu-pm`），在桌面就绪后由 `battery-saver-agent` 自动开启 **CC6 深休眠** 与 **CPPC EPP 动态调优**。
@@ -47,7 +46,7 @@ sudo bash Tools/power/tune-macos-power.sh --dry-run
 sudo bash Tools/power/tune-macos-power.sh --apply
 ```
 这会自动完成：
-* **`pmset -b` 电池档优化**：开启原生低电量模式（`lowpowermode 1`），关闭电池下 `powernap`、`tcpkeepalive`、`proximitywake`、`ttyskeepawake`、`womp`、`standby`、`autopoweroff`、`hibernatemode`，3 分钟息屏 + 降低亮度。
+* **`pmset -b` 电池档与 S4 休眠优化**：开启原生低电量模式（`lowpowermode 1`）与真硬件 ACPI S4 休眠（`hibernatemode 25 standby 1 autopoweroff 0`），关闭电池下 `powernap`、`tcpkeepalive`、`proximitywake`、`ttyskeepawake`、`womp`，3 分钟息屏 + 降低亮度。
 * **静态 3200×2000 壁纸**（`still-wallpaper.sh`）：将登录界面与桌面壁纸替换为静态 `DefaultDesktop.heic`，停止 4K Aerial 视频的 CPU 软解。
 * **静默遥测、OTA 自动下载与 Siri 后台**（保留 XProtect 安全更新）。
 * **安装事件驱动、零轮询守护进程 `com.redmibook.battery-saver`**（`battery-saver-agent.sh` + `panel-rate.c` + `amd-cpu-pm.c`）：
@@ -74,17 +73,15 @@ sudo bash Tools/power/tune-macos-power.sh --apply
 
 ---
 
-## 下一阶段：驱动与硬件级深省电路线（需在 `Yiozolm/nullarc` 与外设驱动上跟进）
+## 下一阶段：驱动与硬件级深省电路线（详见 `NULLARC-EXTREME-POWER-S4-AUDIT-SPEC.md`）
 
-前述 EFI、ACPI（`SSDT-PCI-PM`）、AMD CPU CC6/EPP 以及用户态 `phxctl` GC 11.0.1 MGCG+FGCG 时钟门控与 SMU 三时钟降压已经覆盖了最大的一波功耗；要进一步向 Windows 续航靠拢，剩余的高收益方向如下：
+前述 EFI、ACPI（`SSDT-PCI-PM` / `SSDT-BATT-BIX` / `SSDT-FN-KEYS`）、真硬件 S4 休眠（`PhxBringup` b44 + `HibernationFixup` 1.5.4）、`VoodooGPIO` 1.2.0 触控板 0 Hz 原生 GPIO 中断、`XHCILagFix` 0.2.0 0 Hz USB 等时传输、`SimpleHDA` 1.0.3、`GPP6/WLAN` ASPM L1.2、SDMA0 空闲降频（`800 MHz / 0.70 V`）及 `PhxDRR` 电池 60 Hz 封顶已将拔电轻载静置压至 **`-7.61 ~ -8.07 W`**；剩余可深挖的高收益方向如下：
 
-1. **`PhxBringup.kext` / `nullarc` 补齐真正的 AMD Phoenix GFXOFF 与息屏联动**
-   * 目前已通过 `phxctl` 打开了 GC 11.0.1 MGCG+FGCG **时钟门控**和 SMU 13.0.4 三时钟降压；但真正能让 GFX 供电轨在帧间/息屏时断电归零的 **GFXOFF**（对应 UniXNU Adreno 830 的 IFPC 帧间断电）仍需在 `PhxBringup` / `nullarc` 驱动层（参考 Linux `amdgpu` `smu_v13_0_4_ppt.c` / `gfx_v11_0.c`）安全接入并做好 MMIO 访问保护。
-   * 在 `PhxBringup::setPowerState(0)`（息屏）中实现类似 UniXNU `PianoDarkIdle` 的内核态息屏联动：息屏强制 GFXOFF + 停掉无任务时的 `hangTick` 轮询与 `PhxAMDFB` 空闲 VBL 定时器。
-2. **电池/插电 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1，已落地实测通过）**
-   * `redmibook-amd-cpu-pm` 已内置 `cpb [0|1]`（sel 11/12，`MSR 0xC0010015[25]` 睿频开关）与 `stapm [5000..65000|--nowait]`（sel 41 Phoenix RSMU `0x31/0x32/0x33` 功耗墙 + PM Table `0x004C0007` 实读），并在 `battery-saver-agent` 中提供默认 opt-in 配置（`cpu_cpb=0`/`cpu_stapm=0`，可按需在 `/private/var/db/redmibook-power/conf` 开启分档或插电静音封顶）。
-3. **触控板 `VoodooI2C` 轮询退避或修复 `VoodooGPIOAMD`**
-   * 当前 `SSDT-TPD0` 走纯轮询，持续打断已开启的 AMD CC6 深休眠。短期可借鉴 `UniXNU` 的 `PianoPollBackoff.h` 给 `VoodooI2CHID` 轮询加空闲退避（无触摸退避到 40–50 ms，息屏停扫）；长期修复 Phoenix `AMDI0030` GPIO 中断。
-4. **外设 PCIe D3hot / ASPM 核查与 `ACAD._PSR`**
-   * 核查被 `SSDT-PCI-PM` 屏蔽的外部 PCIe 端点（尤其是 `GPP7.DEV0` Realtek RTS525A 读卡器）与暂未启用驱动的 `00:08.1/00:00.6`（Senary SN6140 HDA）是否停留在 D0/非 ASPM 状态从而阻碍更深 Package C-state。
-   * 若拔电后 `power-audit.sh` 仍显示 `ExternalConnected = Yes`，参考 `EFI/README.md` 为 `\_SB.ACAD` 添加对应的 `SSDT-ADP1`（修复 `_PSR` 返回值）。
+1. **排查 `nullarc` B-73 GFXOFF 导致 CPU Core 0/1 C0 升高问题**
+   * `PhxBringup` 已实现引用计数 GFXOFF，且修好 SDMA0 后硬件 GFXOFF 可达 `0.06 V` / `~92%` 驻留（GPU 省 `0.47 W`），但实测会令 CPU Core 0/1 硬件 C0 从 `~9%` 升至 `~90%`（CC6 跌至 `86.9%`），故当前默认 `gpu_gfxoff=0`；定位根因后可释放纯待机净收益。
+2. **暗屏 DCN 3.1.4 停止内存取数与链路深省电（Phase 2）**
+   * 当前息屏（48 Hz DRR + 2 Hz VBL）下 DCN 仍以 `1.23 GB/s` 扫描内存，片外功耗约 `~3.38 W`；按 `NULLARC-EXTREME-POWER-S4-AUDIT-SPEC.md` Stage 1→3 推进暗屏黑帧停扫与 eDP 快速唤醒。
+3. **电池/插电 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1，已落地实测通过）**
+   * `redmibook-amd-cpu-pm` 已内置 `pmtable`（`0x004C0007` 分域遥测）、`cpb [0|1]` 与 `stapm [5000..65000|--nowait]`，并在 `battery-saver-agent` 中提供默认 opt-in 配置（`cpu_cpb=0`/`cpu_stapm=0`）与 S4 唤醒自动重同步。
+4. **`GPP8/NVME`（KIOXIA BG5 启动盘）PCIe ASPM L1.2 分步验证**
+   * `GPP6/WLAN` L1.2 已稳定转正；待日常 S4 跑稳后，可通过 `Tools/power/sync-esp-pcie-pm.sh --nvme-step1` → `--nvme-step2` 谨慎分步测试启动盘 `CLKREQ#` + LTR + ASPM L1.2。
