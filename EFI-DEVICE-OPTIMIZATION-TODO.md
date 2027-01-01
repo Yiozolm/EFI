@@ -193,7 +193,9 @@
     - **架构上限**：`AirportItlwm` 的 AWDL IOCTL 仅为软件存根（`awdl0` 收包恒为 `0`），因此 `-kgpble` 仅有望改善 **BLE + iCloud/LAN 类接力**（Handoff、通用剪贴板、即时热点/AirDrop BLE 发现），**无法支持真 AWDL 功能**（AirDrop 传文件、无线 Sidecar/通用控制/连续互通相机、Apple Watch 自动解锁）。
     - `Tools/power/tune-macos-power.sh` 仅管理 `pmset -b`，实机 AC 侧已于 S4 推进阶段同步清零 `womp=0` / `powernap=0` / `proximitywake=0` / `tcpkeepalive=0` / `networkoversleep=0`（`ifconfig en0` 已无 `MAGICWAKE`）。
   - **CPU 温控功耗墙 & 风扇监控**：
-    - 实机 `/usr/local/libexec/redmibook-amd-cpu-pm status` 报告 `caps = 0x3c02`，反汇编 selector 62 确认支持：**移动 APU STAPM / Slow PPT / Fast PPT 写入**（bit 1，`setPowerLimits` sel 41）、SMU PMTable（bit 10）、CC6（bit 11）、CPPC/EPP/PerfLimits（bit 12+13），另支持 MSR `0xC0010015` bit 25 软关睿频（`setCPBState` sel 12 / `getCPBState` sel 19）；桌面 PBO/cHTC/CO 均不支持。
+    - 实机 `/usr/local/libexec/redmibook-amd-cpu-pm status` 报告 `caps = 0x3c02`，反汇编 `AMDRyzenCPUPowerManagement 3.52.1` 精确核实 ABI：
+      - **CPB 睿频开关**：读取为 **sel 11**（`getCPBState`，注意输出为 16 B `structureOutput` `[cpb_supported, cpb_enabled]`，并非 sel 19）、写入为 **sel 12**（`setCPBState`，1 scalar `0|1`，经 `mp_rendezvous` 全核写 `MSR 0xC0010015` bit 25，持久化且内核 `reapplyPerCoreConfig()` 支持唤醒重施）。
+      - **移动 APU 功耗墙**：`caps` bit 1（`0x0002`）启用 **sel 41**（`setPowerLimits`，需 3 个 scalar 均在 `[1000, 500000]` mW），在 `kSmuRembrandtPhoenix` 下经 `kRsmuApu`（`0x03B10A20/A88/A80`）将 `args[0]` 同步写入 **`0x31`（STAPM）/ `0x32`（Fast PPT）/ `0x33`（Slow PPT）**，驱动缓存读回走 **sel 36**，硬件实时值走 PM Table `0x004C0007`（含 `0x040` `tctl_lim=100°C` / `0x058` `stt_lim=60°C`）；`setCHTCLimit`（sel 46，`0x9f56=0`）与桌面 PBO/CO 均不支持。
     - 实时 SMC `FNum = 0`；`AMDRyzenCPUPowerManagement::findBoardEC()` 仅支持台式机 SuperIO 与华硕水冷主板 EC；原厂 `EC0.ERAM` 虽有 9 路温度 `TSR0..TSR8`（`TSR1` → `TZ01._TMP`，`TSR4` 机身超 `60°C` 触发 `_Q9C` 限 `5W`），但未暴露风扇 RPM 寄存器（`SSDT-9` `APX7` 写死 `0xFFFFFFFF`），需通过 `SSDT-5` `WMID.WMAA`（`MIFS` SMI `0xD0`，对应 Linux `bitland-mifs-wmi`）读取，macOS 无现成驱动，**工程量大/ROI 低，暂缓**。
   - **键盘 Fn 快捷键与 `Fn+K` 性能档**：
     - 亮度键走 `_Q04`/`_Q05` → `Notify(GP17.VGA.LCD, 0x87/0x86)` → `BrightnessKeys.kext`（已原生工作）；音量等常规多媒体键走 `KBC0` 标准 PS/2 扫描码。
@@ -218,5 +220,10 @@
       - `Fn+K` 实测完整循环三档 `pmtable` 功耗墙：**均衡（`STNM=1`）`49.5W / 60.0W / 50.0W`** → **极速（`STNM=3`）`63.5W / 65.0W / 54.0W`（整机实跑 `54.24W`）** → **静谧（`STNM=2`）`15.0W / 35.0W / 30.0W`**。*（注：原厂 `HPTC` 仅在 `ADPW ≥ 100W` 或电池态解锁三档；实测部分 120W 手机充因标准 USB-PD 仅握手 ≤65W，硬件 EC 会按原厂保护逻辑落入 `HAC3` 40W/60W 固定档。）*
       - 新版 `FNKEYS (00001001)` 与 `BATTBIX (00001000)` 正常同载，两次重启验收自开机起内核 `AppleACPIPlatform` 的 **`AE_AML_BUFFER_LIMIT` 报错彻底清零（`0` 条）**；F1–F5 / F10 / `Fn+Esc` 与 `AppleSmartBattery` 均无回退。
       - *(其余 F6–F9 / F11 / F12 键位映射按需留待后续用 `Notify(KBC0, 0x03xx/0x04xx)` 扩展。)*
-  - [ ] **[中 ROI / 归口 `Tools/power/`] CPU `CPB` / `STAPM` 控温扩展**：按需在 `Tools/power/amd-cpu-pm.c` 接入 `setCPBState`（sel 12/19）与移动版 `setPowerLimits`（sel 41），与 `Tools/power/POWER-OPTIMIZATION-TODO.md` Track 3 对齐。
+  - [x] **[中 ROI / 归口 `Tools/power/`，2027-01-01 实机写入验收通过] CPU `CPB` / `STAPM` 控温扩展**：
+    - 在 `Tools/power/amd-cpu-pm.c` 接入 `cpb [0|1]`（sel 11 16 B `structureOutput` 读 / sel 12 全核 `MSR 0xC0010015[25]` 写 + 读回校验）、`stapm [5000..65000|--nowait]`（sel 62/36 + PM Table `0x004C0007` 实读 / sel 41 移动 APU RSMU `0x31/0x32/0x33` 写 + 读回校验，硬围栏 `5..65 W`）、并在 `status` 末尾追加 `cpb_on`/`cpb_supported`/`stapm_set_mw`（`clang -O2 -Wall -Wextra -Werror` 0 警，18 组非法参数与非 root `0xe00002c1` 门控通过）。
+    - 在 `Tools/power/battery-saver-agent.sh` 与 `Tools/power/tune-macos-power.sh` 接入默认 opt-in（`cpu_cpb=0` / `cpu_stapm=0`，零回归且不覆写 `Fn+K`）的分档控温管理（`bat_cpb`/`dark_cpb`/`ac_cpb` 与 `bat_stapm_mw`/`dark_stapm_mw`/`ac_stapm_mw`；降限前若处于 `Fn+K` 静谧档 `<=20 W` 保留 `stapm_lim_mw` 绝不抬高，均衡/极速档则采集不随 STT 漂移的 `fast_lim_mw`；同值切换去重、支持插电安静封顶、S4 唤醒自动清缓存；通过全部状态机单测），并在 `Tools/power/bisect-power-knobs.sh` 新增 `cpb_off` 与 `stapm_15w` 隔离阶段。
+    - **实机验证结果（`~/Documents/bisect-power-knobs-20270101-110947.log`，AC 态、`PhxBringup` b44、`3/3 PASS`）**：
+      - 手动 `cpb 0/1` 与 `stapm 15000` 写入/读回/还原全通；隔离 bisect：`baseline` `44.14 W / 58.5°C` → `cpb_off` `43.87 W`（前次重载 `52.34 W → 45.11 W` `-7.23 W`，`cpb_on=0` 核验通过）→ **`stapm_15w` 封装精准钉死 `15.00 W`（`-29.14 W` / 前次 `-37.34 W`）、`51.3°C`（`-7.2°C`）**，SMU 自动将全开 780M + 7840HS 压入 15 W 功耗包络；0 崩溃、0 `phx_hang_kills`、`WindowServer` 存活。
+      - **真机细节实证**：Phoenix PM Table `0x000`（`stapm_lim_mw`）受 STAPM 时间常数与 STT 皮肤温度缓慢调制，而 `0x008`（`fast_lim_mw`）与 `0x010`（`slow_lim_mw`）瞬时生效；还原后 `driver_set_mw = fast_lim_mw = 54789 mW`（0 mW 漂移）、`cpb_on = 1`、`cc6_on = 1`、`tctl = 42.5°C`。
   - [ ] *(暂缓 / 低 ROI)* 真实 PD 适配器瓦数 / 电池温度（需魔改 `SMCBatteryManager`）与风扇 RPM 监控（需自写 `WMID.WMAA` → VirtualSMC 插件）。

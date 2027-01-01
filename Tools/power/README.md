@@ -81,8 +81,8 @@ sudo bash Tools/power/tune-macos-power.sh --apply
 1. **`PhxBringup.kext` / `nullarc` 补齐真正的 AMD Phoenix GFXOFF 与息屏联动**
    * 目前已通过 `phxctl` 打开了 GC 11.0.1 MGCG+FGCG **时钟门控**和 SMU 13.0.4 三时钟降压；但真正能让 GFX 供电轨在帧间/息屏时断电归零的 **GFXOFF**（对应 UniXNU Adreno 830 的 IFPC 帧间断电）仍需在 `PhxBringup` / `nullarc` 驱动层（参考 Linux `amdgpu` `smu_v13_0_4_ppt.c` / `gfx_v11_0.c`）安全接入并做好 MMIO 访问保护。
    * 在 `PhxBringup::setPowerState(0)`（息屏）中实现类似 UniXNU `PianoDarkIdle` 的内核态息屏联动：息屏强制 GFXOFF + 停掉无任务时的 `hangTick` 轮询与 `PhxAMDFB` 空闲 VBL 定时器。
-2. **电池态 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1）**
-   * 当前 `amd-cpu-pm` 已联动 CC6 深休眠与 CPPC EPP（`240`/`255`/`0`）。`AMDRyzenCPUPowerManagement` 3.52.1 内核驱动还内置了 `setCPBState`（核心睿频开关）、`setCppcPerfLimits` 及 SMU 功耗上限接口；若实测轻载日常使用时仍因瞬时睿频拉高整机功耗，可扩展 `amd-cpu-pm.c` 在电池/息屏态按需封顶。
+2. **电池/插电 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1，已落地实测通过）**
+   * `redmibook-amd-cpu-pm` 已内置 `cpb [0|1]`（sel 11/12，`MSR 0xC0010015[25]` 睿频开关）与 `stapm [5000..65000|--nowait]`（sel 41 Phoenix RSMU `0x31/0x32/0x33` 功耗墙 + PM Table `0x004C0007` 实读），并在 `battery-saver-agent` 中提供默认 opt-in 配置（`cpu_cpb=0`/`cpu_stapm=0`，可按需在 `/private/var/db/redmibook-power/conf` 开启分档或插电静音封顶）。
 3. **触控板 `VoodooI2C` 轮询退避或修复 `VoodooGPIOAMD`**
    * 当前 `SSDT-TPD0` 走纯轮询，持续打断已开启的 AMD CC6 深休眠。短期可借鉴 `UniXNU` 的 `PianoPollBackoff.h` 给 `VoodooI2CHID` 轮询加空闲退避（无触摸退避到 40–50 ms，息屏停扫）；长期修复 Phoenix `AMDI0030` GPIO 中断。
 4. **外设 PCIe D3hot / ASPM 核查与 `ACAD._PSR`**

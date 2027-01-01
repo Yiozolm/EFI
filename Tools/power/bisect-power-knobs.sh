@@ -33,8 +33,8 @@ Options:
   --with-dark     Append the display-sleep/wake Dark-mode verification stage
   --stages LIST   Comma-separated stages to run (default:
                   baseline,cc6,gpu_cg,gpu_cg_gfxoff,smu_800,smu_400,combined)
-                  Valid stages: baseline, cc6, gpu_cg, gpu_cg_gfxoff,
-                                smu_800, smu_400, combined, dark
+                  Valid stages: baseline, cc6, cpb_off, stapm_15w, gpu_cg,
+                                gpu_cg_gfxoff, smu_800, smu_400, combined, dark
   --dry-run       Show planned stages and checks without touching hardware
   --no-log        Do not save report to ~/Documents/bisect-power-knobs-*.log
   -h, --help      Show this help
@@ -75,7 +75,7 @@ fi
 IFS=',' read -r -a STAGES <<< "$STAGES_CSV"
 for st in "${STAGES[@]}"; do
   case "$st" in
-    baseline|cc6|gpu_cg|gpu_cg_gfxoff|smu_800|smu_400|combined|dark) ;;
+    baseline|cc6|cpb_off|stapm_15w|gpu_cg|gpu_cg_gfxoff|smu_800|smu_400|combined|dark) ;;
     *) echo "bisect: invalid stage '$st'" >&2; exit 2 ;;
   esac
 done
@@ -118,6 +118,8 @@ fi
 HAD_OFF=0
 [[ -e "$STATE_DIR/off" ]] && HAD_OFF=1
 CAP_PID=""
+ORIG_STAPM_MW=""
+TOUCHED_STAPM=0
 SUMMARY_ROWS=()
 FAIL_COUNT=0
 CLEANED_UP=0
@@ -207,6 +209,10 @@ stop_cap_helper() {
 reset_neutral() {
   stop_cap_helper
   "$AMD_CPU_PM" c6 0 >/dev/null 2>&1 || true
+  "$AMD_CPU_PM" cpb 1 >/dev/null 2>&1 || true
+  if [[ "$TOUCHED_STAPM" -eq 1 && "$ORIG_STAPM_MW" =~ ^[0-9]+$ && "$ORIG_STAPM_MW" -ge 5000 && "$ORIG_STAPM_MW" -le 65000 ]]; then
+    "$AMD_CPU_PM" stapm "$ORIG_STAPM_MW" >/dev/null 2>&1 || true
+  fi
   "$AMD_CPU_PM" epp 0 >/dev/null 2>&1 || true
   sysctl_set debug.phx_gfxoff 0
   sysctl_set debug.phx_cgpg 0
@@ -260,7 +266,7 @@ sample_and_record() {
   local stage="$1" desc="$2" check_cmd="$3"
   local ws_before kills_before diag_before go_ent_before go_ex_before
   local ws_after kills_after diag_after go_ent_after go_ex_after
-  local settle idle_wait w_sum=0 w_cnt=0 i st pw pt cc6 epp lim batt_w
+  local settle idle_wait w_sum=0 w_cnt=0 i st pw pt cc6 cpb epp lim batt_w
   local gfx_mhz fclk_mhz reg_ec48 cgpg_cur go_cur notes="" status="PASS"
 
   ws_before=$(windowserver_pid)
@@ -294,6 +300,7 @@ sample_and_record() {
   st=$("$AMD_CPU_PM" status 2>/dev/null || true)
   pt=$(cpu_pm_field "$st" pkg_temp_c)
   cc6=$(cpu_pm_field "$st" cc6_on)
+  cpb=$(cpu_pm_field "$st" cpb_on)
   epp=$(cpu_pm_field "$st" epp)
   lim=$(cpu_pm_field "$st" cppc_lim)
   cgpg_cur=$(sysctl_get debug.phx_cgpg)
@@ -395,6 +402,37 @@ for st in "${STAGES[@]}"; do
       "$AMD_CPU_PM" c6 1 >/dev/null 2>&1 || true
       sample_and_record "cc6" "ONLY cpu_cc6=1" \
         '[[ "$cc6" == "1" && "$cgpg_cur" == "0" && "$go_cur" == "0" ]] || { echo "EXPECT(cc6=1,cgpg=0,go=0)"; false; }'
+      reset_neutral
+      ;;
+    cpb_off)
+      reset_neutral
+      "$AMD_CPU_PM" cpb 0 >/dev/null 2>&1 || true
+      sample_and_record "cpb_off" "ONLY cpu_cpb=0 (boost OFF, <=3.8 GHz base)" \
+        '[[ "$cpb" == "0" && "$cc6" == "0" && "$cgpg_cur" == "0" && "$go_cur" == "0" ]] || { echo "EXPECT(cpb=0,cc6=0,cgpg=0,go=0)"; false; }'
+      reset_neutral
+      ;;
+    stapm_15w)
+      reset_neutral
+      if [[ -z "$ORIG_STAPM_MW" ]]; then
+        _st_line=$("$AMD_CPU_PM" stapm 2>/dev/null || true)
+        _st_s=$(cpu_pm_field "$_st_line" stapm_lim_mw)
+        _st_f=$(cpu_pm_field "$_st_line" fast_lim_mw)
+        if [[ "$_st_s" =~ ^[0-9]+$ && "$_st_s" -ge 5000 && "$_st_s" -le 20000 ]]; then
+          ORIG_STAPM_MW="$_st_s"
+        elif [[ "$_st_f" =~ ^[0-9]+$ && "$_st_f" -ge 5000 && "$_st_f" -le 65000 ]]; then
+          ORIG_STAPM_MW="$_st_f"
+        elif [[ "$_st_s" =~ ^[0-9]+$ && "$_st_s" -ge 5000 && "$_st_s" -le 65000 ]]; then
+          ORIG_STAPM_MW="$_st_s"
+        else
+          ORIG_STAPM_MW=50000
+        fi
+      fi
+      ok=1
+      "$AMD_CPU_PM" stapm 15000 >/dev/null 2>&1 && TOUCHED_STAPM=1 || ok=0
+      # Phoenix PM Table 0x000 (stapm_lim_mw) slews gradually over the STAPM time constant,
+      # whereas 0x008 (fast_lim_mw) & 0x010 (slow_lim_mw) snap immediately to 15000 mW.
+      sample_and_record "stapm_15w" "ONLY SMU STAPM/Fast/Slow = 15000 mW" \
+        '_sl=$("$AMD_CPU_PM" stapm 2>/dev/null || true); _fmw=$(cpu_pm_field "$_sl" fast_lim_mw); _smw=$(cpu_pm_field "$_sl" slow_lim_mw); _dmw=$(cpu_pm_field "$_sl" driver_set_mw); [[ "$ok" == "1" && "$_dmw" == "15000" && "$_fmw" =~ ^[0-9]+$ && "$_fmw" -le 15500 && "$_smw" =~ ^[0-9]+$ && "$_smw" -le 15500 ]] || { echo "EXPECT(stapm_ok=1,drv=15000,fast/slow<=15500,got=drv:${_dmw:-?}/fast:${_fmw:-?}/slow:${_smw:-?})"; false; }'
       reset_neutral
       ;;
     gpu_cg)

@@ -5,13 +5,17 @@
  * call it safely before or after installing the kext.
  *
  * Usage:
- *   redmibook-amd-cpu-pm status             # print pkg power, Tctl, CC6, CPPC/EPP/limits, caps
+ *   redmibook-amd-cpu-pm status             # print pkg power, Tctl, CC6, CPPC/EPP/limits, CPB, caps
  *   redmibook-amd-cpu-pm pmtable [--raw|--nowait]
  *                                           # read SMU PM Table (sel 56/57; decodes Phoenix 0x004C0007)
  *   redmibook-amd-cpu-pm c6 <0|1>           # enable/disable AMD CC6 deep idle (root)
  *   redmibook-amd-cpu-pm epp <0..255>       # engage CPPC autonomous mode + EPP (root)
  *   redmibook-amd-cpu-pm cppc <0|1>         # toggle CPPC autonomous mode (root)
  *   redmibook-amd-cpu-pm cap <min> <max>    # hold CPPC perf limits (sel 69) until SIGTERM/SIGINT
+ *   redmibook-amd-cpu-pm cpb [0|1]          # read (sel 11) or toggle (sel 12, root) AMD Core Performance Boost
+ *   redmibook-amd-cpu-pm stapm [5000..65000|--nowait]
+ *                                           # read live STAPM/Fast/Slow/thermal limits, or set mobile APU
+ *                                           # STAPM/Fast/Slow PPT ceiling in mW (sel 41, root)
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -23,6 +27,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#define STAPM_MIN_MW 5000ULL
+#define STAPM_MAX_MW 65000ULL
+#define PMTABLE_VER_PHOENIX 0x004C0007U
+#define PMTABLE_MIN_SIZE_PHOENIX 0xB00U
 
 static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int sig) { (void)sig; g_stop = 1; }
@@ -40,10 +49,20 @@ static int parse_u64_range(const char *s, uint64_t max_val, uint64_t *out)
     return 0;
 }
 
+static int parse_u64_bounds(const char *s, uint64_t min_val, uint64_t max_val, uint64_t *out)
+{
+    uint64_t v = 0;
+    if (parse_u64_range(s, max_val, &v) != 0) return -1;
+    if (v < min_val) return -1;
+    *out = v;
+    return 0;
+}
+
 static void print_usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s status | pmtable [--raw|--nowait] | c6 <0|1> | epp <0..255> | cppc <0|1> | cap <min> <max>\n",
+            "usage: %s status | pmtable [--raw|--nowait] | c6 <0|1> | epp <0..255> | "
+            "cppc <0|1> | cap <min> <max> | cpb [0|1] | stapm [5000..65000|--nowait]\n",
             prog);
 }
 
@@ -59,6 +78,19 @@ static int open_amd_pm(io_connect_t *out_conn)
         return 1;
     }
     return 0;
+}
+
+static kern_return_t query_cpb(io_connect_t conn, uint64_t *supported, uint64_t *enabled)
+{
+    /* Selector 11 (getCPBState) uses a 16-byte structureOutput: [cpb_supported, cpb_enabled]. */
+    uint64_t out[2] = {0, 0};
+    size_t sz = sizeof(out);
+    kern_return_t kr = IOConnectCallStructMethod(conn, 11, NULL, 0, out, &sz);
+    if (kr != KERN_SUCCESS) return kr;
+    if (sz < sizeof(out)) return kIOReturnUnderrun;
+    if (supported) *supported = out[0];
+    if (enabled) *enabled = out[1];
+    return KERN_SUCCESS;
 }
 
 static int cmd_status(io_connect_t conn)
@@ -78,6 +110,13 @@ static int cmd_status(io_connect_t conn)
     uint64_t caps[5] = {0};
     uint32_t caps_cnt = 5;
     kern_return_t kr_caps = IOConnectCallScalarMethod(conn, 62, NULL, 0, caps, &caps_cnt);
+
+    uint64_t cpb_sup = 0, cpb_on = 0;
+    kern_return_t kr_cpb = query_cpb(conn, &cpb_sup, &cpb_on);
+
+    uint64_t pwr[3] = {0, 0, 0};
+    uint32_t pwr_cnt = 3;
+    kern_return_t kr_pwr = IOConnectCallScalarMethod(conn, 36, NULL, 0, pwr, &pwr_cnt);
 
     uint64_t ncores = 0;
     uint32_t ncores_cnt = 1;
@@ -109,6 +148,14 @@ static int cmd_status(io_connect_t conn)
     if (kr_caps == KERN_SUCCESS && caps_cnt >= 1) {
         printf(" caps=0x%llx", (unsigned long long)caps[0]);
     }
+    if (kr_cpb == KERN_SUCCESS) {
+        printf(" cpb_on=%llu cpb_supported=%llu",
+               (unsigned long long)cpb_on, (unsigned long long)cpb_sup);
+    }
+    if (kr_pwr == KERN_SUCCESS && pwr_cnt >= 3 &&
+        kr_caps == KERN_SUCCESS && caps_cnt >= 1 && (caps[0] & 0x2ULL)) {
+        printf(" stapm_set_mw=%llu", (unsigned long long)pwr[0]);
+    }
     printf("\n");
     return 0;
 }
@@ -127,7 +174,18 @@ static uint32_t pm_u32(const uint8_t *buf, size_t off)
     return v;
 }
 
-static int cmd_pmtable(io_connect_t conn, int raw_mode, int no_wait)
+static uint32_t watts_to_mw(float w)
+{
+    if (!(w > 0.0f)) return 0U;
+    double mw = (double)w * 1000.0 + 0.5;
+    if (mw >= (double)UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)mw;
+}
+
+static int read_pmtable_buf(io_connect_t conn, int no_wait,
+                            uint8_t **out_buf, size_t *out_got,
+                            uint32_t *out_ver, uint32_t *out_size,
+                            uint64_t *out_age_ms)
 {
     uint64_t meta[8] = {0};
     uint32_t meta_cnt = 8;
@@ -182,6 +240,23 @@ static int cmd_pmtable(io_connect_t conn, int raw_mode, int no_wait)
         got += chunk;
     }
 
+    *out_buf = buf;
+    *out_got = got;
+    *out_ver = ver;
+    *out_size = size;
+    *out_age_ms = age_ms;
+    return 0;
+}
+
+static int cmd_pmtable(io_connect_t conn, int raw_mode, int no_wait)
+{
+    uint8_t *buf = NULL;
+    size_t got = 0;
+    uint32_t ver = 0, size = 0;
+    uint64_t age_ms = 0;
+    if (read_pmtable_buf(conn, no_wait, &buf, &got, &ver, &size, &age_ms) != 0)
+        return 1;
+
     if (raw_mode) {
         printf("pmtable_ver=0x%08x size=%u age_ms=%llu\n",
                ver, size, (unsigned long long)age_ms);
@@ -197,7 +272,7 @@ static int cmd_pmtable(io_connect_t conn, int raw_mode, int no_wait)
     }
 
     /* Fail-closed decoder: only decode offsets verified on Phoenix PM Table 0x004C0007 (0xB00 bytes). */
-    if (ver != 0x004C0007U || got < 0xB00U) {
+    if (ver != PMTABLE_VER_PHOENIX || got < PMTABLE_MIN_SIZE_PHOENIX) {
         printf("pmtable_ver=0x%08x size=%u age_ms=%llu unsupported_layout=1\n",
                ver, size, (unsigned long long)age_ms);
         free(buf);
@@ -273,6 +348,131 @@ static int cmd_pmtable(io_connect_t conn, int raw_mode, int no_wait)
     return 0;
 }
 
+static int cmd_cpb_get(io_connect_t conn)
+{
+    uint64_t sup = 0, on = 0;
+    kern_return_t kr = query_cpb(conn, &sup, &on);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "amd-cpu-pm: getCPBState (sel 11) failed (0x%08x)\n", kr);
+        return 1;
+    }
+    printf("cpb_on=%llu cpb_supported=%llu\n",
+           (unsigned long long)on, (unsigned long long)sup);
+    return 0;
+}
+
+static int cmd_cpb_set(io_connect_t conn, uint64_t enable)
+{
+    uint64_t sup = 0, before = 0;
+    kern_return_t kr = query_cpb(conn, &sup, &before);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "amd-cpu-pm: getCPBState (sel 11) failed (0x%08x)\n", kr);
+        return 1;
+    }
+    if (!sup) {
+        fprintf(stderr, "amd-cpu-pm: CPB control is not supported by this CPU\n");
+        return 1;
+    }
+    kr = IOConnectCallScalarMethod(conn, 12, &enable, 1, NULL, NULL);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "amd-cpu-pm: setCPBState(%llu) (sel 12) failed (0x%08x)\n",
+                (unsigned long long)enable, kr);
+        return 1;
+    }
+    uint64_t after = 0;
+    kr = query_cpb(conn, NULL, &after);
+    if (kr != KERN_SUCCESS || after != enable) {
+        fprintf(stderr, "amd-cpu-pm: CPB readback verification failed (want=%llu got=%llu kr=0x%08x)\n",
+                (unsigned long long)enable, (unsigned long long)after, kr);
+        return 1;
+    }
+    printf("cpb_on=%llu\n", (unsigned long long)after);
+    return 0;
+}
+
+static int cmd_stapm_get(io_connect_t conn, int no_wait)
+{
+    uint64_t caps[5] = {0};
+    uint32_t caps_cnt = 5;
+    kern_return_t kr_caps = IOConnectCallScalarMethod(conn, 62, NULL, 0, caps, &caps_cnt);
+    unsigned apu_sup = (kr_caps == KERN_SUCCESS && caps_cnt >= 1 && (caps[0] & 0x2ULL)) ? 1U : 0U;
+
+    uint64_t pwr[3] = {0, 0, 0};
+    uint32_t pwr_cnt = 3;
+    kern_return_t kr_pwr = IOConnectCallScalarMethod(conn, 36, NULL, 0, pwr, &pwr_cnt);
+    uint64_t drv_mw = (kr_pwr == KERN_SUCCESS && pwr_cnt >= 3) ? pwr[0] : 0ULL;
+
+    uint8_t *buf = NULL;
+    size_t got = 0;
+    uint32_t ver = 0, size = 0;
+    uint64_t age_ms = 0;
+    if (read_pmtable_buf(conn, no_wait, &buf, &got, &ver, &size, &age_ms) != 0)
+        return 1;
+
+    if (ver != PMTABLE_VER_PHOENIX || got < PMTABLE_MIN_SIZE_PHOENIX) {
+        fprintf(stderr, "amd-cpu-pm: unsupported PM table layout 0x%08x (size=%u)\n", ver, size);
+        free(buf);
+        return 1;
+    }
+
+    uint32_t stapm_lim_mw = watts_to_mw(pm_f32(buf, 0x000));
+    uint32_t stapm_cur_mw = watts_to_mw(pm_f32(buf, 0x004));
+    uint32_t fast_lim_mw  = watts_to_mw(pm_f32(buf, 0x008));
+    uint32_t slow_lim_mw  = watts_to_mw(pm_f32(buf, 0x010));
+    float tctl_lim_c      = pm_f32(buf, 0x040);
+    float tctl_c          = pm_f32(buf, 0x044);
+    float stt_lim_c       = pm_f32(buf, 0x058);
+    float stt_apu_c       = pm_f32(buf, 0x05C);
+
+    printf("stapm_lim_mw=%u stapm_cur_mw=%u fast_lim_mw=%u slow_lim_mw=%u "
+           "tctl_c=%.1f tctl_lim_c=%.1f stt_apu_c=%.1f stt_lim_c=%.1f "
+           "driver_set_mw=%llu stapm_supported=%u age_ms=%llu\n",
+           stapm_lim_mw, stapm_cur_mw, fast_lim_mw, slow_lim_mw,
+           tctl_c, tctl_lim_c, stt_apu_c, stt_lim_c,
+           (unsigned long long)drv_mw, apu_sup, (unsigned long long)age_ms);
+    free(buf);
+    return 0;
+}
+
+static int cmd_stapm_set(io_connect_t conn, uint64_t mw)
+{
+    uint64_t caps[5] = {0};
+    uint32_t caps_cnt = 5;
+    kern_return_t kr = IOConnectCallScalarMethod(conn, 62, NULL, 0, caps, &caps_cnt);
+    if (kr != KERN_SUCCESS || caps_cnt < 1 || (caps[0] & 0x2ULL) == 0ULL) {
+        fprintf(stderr, "amd-cpu-pm: mobile APU STAPM/PPT power limits not supported (caps=0x%llx kr=0x%08x)\n",
+                (unsigned long long)(caps_cnt >= 1 ? caps[0] : 0ULL), kr);
+        return 1;
+    }
+
+    /*
+     * AMDRyzenCPUPowerManagement 3.52.1 sel 41 (setPowerLimits) validates all 3 scalar
+     * inputs in [1000, 500000] mW; on mobile APU (caps bit 1), it writes args[0] to
+     * Phoenix RSMU 0x31 (STAPM), 0x32 (Fast PPT), and 0x33 (Slow PPT) and stores args[0]
+     * in driver state readable via sel 36.
+     */
+    uint64_t args[3] = {mw, mw, mw};
+    kr = IOConnectCallScalarMethod(conn, 41, args, 3, NULL, NULL);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "amd-cpu-pm: setPowerLimits(%llu mW) (sel 41) failed (0x%08x)\n",
+                (unsigned long long)mw, kr);
+        return 1;
+    }
+
+    uint64_t pwr[3] = {0, 0, 0};
+    uint32_t pwr_cnt = 3;
+    kr = IOConnectCallScalarMethod(conn, 36, NULL, 0, pwr, &pwr_cnt);
+    if (kr != KERN_SUCCESS || pwr_cnt < 1 || pwr[0] != mw) {
+        fprintf(stderr, "amd-cpu-pm: STAPM readback verification failed (want=%llu got=%llu kr=0x%08x)\n",
+                (unsigned long long)mw, (unsigned long long)(pwr_cnt >= 1 ? pwr[0] : 0ULL), kr);
+        return 1;
+    }
+
+    printf("stapm_mw=%llu fast_mw=%llu slow_mw=%llu\n",
+           (unsigned long long)mw, (unsigned long long)mw, (unsigned long long)mw);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -280,7 +480,10 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    enum { CMD_STATUS, CMD_PMTABLE, CMD_C6, CMD_EPP, CMD_CPPC, CMD_CAP } cmd;
+    enum {
+        CMD_STATUS, CMD_PMTABLE, CMD_C6, CMD_EPP, CMD_CPPC, CMD_CAP,
+        CMD_CPB_GET, CMD_CPB_SET, CMD_STAPM_GET, CMD_STAPM_SET
+    } cmd;
     uint64_t in[2] = {0, 0};
     int pmt_raw = 0;
     int pmt_nowait = 0;
@@ -325,6 +528,27 @@ int main(int argc, char **argv)
             return 2;
         }
         cmd = CMD_CAP;
+    } else if (strcmp(argv[1], "cpb") == 0 && argc == 2) {
+        cmd = CMD_CPB_GET;
+    } else if (strcmp(argv[1], "cpb") == 0 && argc == 3) {
+        if (parse_u64_range(argv[2], 1, &in[0]) != 0) {
+            fprintf(stderr, "amd-cpu-pm: cpb expects 0 or 1 (got '%s')\n", argv[2]);
+            return 2;
+        }
+        cmd = CMD_CPB_SET;
+    } else if (strcmp(argv[1], "stapm") == 0 && argc == 2) {
+        cmd = CMD_STAPM_GET;
+    } else if (strcmp(argv[1], "stapm") == 0 && argc == 3 && strcmp(argv[2], "--nowait") == 0) {
+        pmt_nowait = 1;
+        cmd = CMD_STAPM_GET;
+    } else if (strcmp(argv[1], "stapm") == 0 && argc == 3) {
+        if (parse_u64_bounds(argv[2], STAPM_MIN_MW, STAPM_MAX_MW, &in[0]) != 0) {
+            fprintf(stderr,
+                    "amd-cpu-pm: stapm expects <%llu..%llu> mW (e.g. 15000 for 15W, got '%s')\n",
+                    (unsigned long long)STAPM_MIN_MW, (unsigned long long)STAPM_MAX_MW, argv[2]);
+            return 2;
+        }
+        cmd = CMD_STAPM_SET;
     } else {
         print_usage(argv[0]);
         return 2;
@@ -340,6 +564,18 @@ int main(int argc, char **argv)
         break;
     case CMD_PMTABLE:
         rc = cmd_pmtable(conn, pmt_raw, pmt_nowait);
+        break;
+    case CMD_CPB_GET:
+        rc = cmd_cpb_get(conn);
+        break;
+    case CMD_CPB_SET:
+        rc = cmd_cpb_set(conn, in[0]);
+        break;
+    case CMD_STAPM_GET:
+        rc = cmd_stapm_get(conn, pmt_nowait);
+        break;
+    case CMD_STAPM_SET:
+        rc = cmd_stapm_set(conn, in[0]);
         break;
     case CMD_C6: {
         kern_return_t kr = IOConnectCallScalarMethod(conn, 61, &in[0], 1, NULL, NULL);

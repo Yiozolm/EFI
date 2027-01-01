@@ -66,6 +66,14 @@
 #       bat_epp=240     # Save-mode CPPC EPP (0=perf .. 255=power-save)
 #       dark_epp=255    # Dark-mode CPPC EPP
 #       ac_epp=0        # Normal-mode CPPC EPP
+#       cpu_cpb=0       # opt-in (1): manage AMD Core Performance Boost (MSR 0xC0010015[25]) per mode
+#       bat_cpb=0       # Save-mode CPB (0=boost OFF <=3.8 GHz base, 1=boost ON)
+#       dark_cpb=0      # Dark-mode CPB (0=boost OFF)
+#       ac_cpb=1        # Normal-mode (AC) CPB (1=boost ON; set 0 for cool/quiet AC ceiling)
+#       cpu_stapm=0     # opt-in (1): manage Phoenix SMU STAPM/Fast/Slow PPT ceiling (mW) per mode
+#       bat_stapm_mw=15000  # Save-mode STAPM/Fast/Slow ceiling (5000..65000 mW; never raises above Fn+K)
+#       dark_stapm_mw=12000 # Dark-mode STAPM/Fast/Slow ceiling (5000..65000 mW)
+#       ac_stapm_mw=0       # Normal-mode STAPM ceiling (0=auto-restore saved Fn+K/BIOS limit; or 5000..65000 mW)
 #
 # Usage (root):
 #   redmibook-battery-saver                   # run event loop (invoked by LaunchDaemon)
@@ -833,25 +841,160 @@ cpu_cppc_cap_apply() {
   fi
 }
 
+cpu_cpb_restore() {
+  [ -f "$STATE_DIR/cpu_cpb.profile" ] || return 0
+  rm -f "$STATE_DIR/cpu_cpb.profile"
+  [ -x "$AMD_CPU_PM" ] || return 0
+  "$AMD_CPU_PM" cpb 1 >/dev/null 2>&1 && say "cpu-pm: restored AMD CPB=1 (boost ON)" || true
+}
+
+cpu_cpb_apply() {
+  # $1 = profile (save | dark | normal)
+  [ "$(conf_get cpu_cpb 0)" = 1 ] || return 0
+  [ -x "$AMD_CPU_PM" ] || return 0
+  prof="$1"
+  case "$prof" in
+    dark)   want=$(conf_get dark_cpb 0) ;;
+    save)   want=$(conf_get bat_cpb 0) ;;
+    *)      want=$(conf_get ac_cpb 1) ;;
+  esac
+  case "$want" in 0|1) ;; *) return 0 ;; esac
+  if [ "$prof" = normal ] && [ "$want" = 1 ]; then
+    cpu_cpb_restore
+    return 0
+  fi
+  prev=$(cat "$STATE_DIR/cpu_cpb.profile" 2>/dev/null || true)
+  [ "$prev" = "$prof $want" ] && return 0
+  prev_val="${prev#* }"
+  if [ -n "$prev" ] && [ "$prev_val" = "$want" ]; then
+    printf '%s %s\n' "$prof" "$want" > "$STATE_DIR/cpu_cpb.profile"
+    return 0
+  fi
+  if "$AMD_CPU_PM" cpb "$want" >/dev/null 2>&1; then
+    printf '%s %s\n' "$prof" "$want" > "$STATE_DIR/cpu_cpb.profile"
+    say "cpu-pm: AMD CPB=$want (profile=$prof)"
+  fi
+}
+
+cpu_stapm_read_hw_mw() {
+  _line=$("$AMD_CPU_PM" stapm 2>/dev/null || true)
+  # On Phoenix PM Table 0x004C0007, 0x000 (stapm_lim_mw) slews with STT skin temp,
+  # while 0x008 (fast_lim_mw) stays static (60000 Balanced / 65000 Turbo / 35000 Quiet).
+  # Preserve Fn+K Quiet (stapm_lim_mw <= 20000); otherwise save fast_lim_mw to avoid STT drift.
+  _mw=$(printf '%s\n' "$_line" | awk '{
+    s=""; f=""
+    for (i = 1; i <= NF; i++) {
+      split($i, a, "=")
+      if (a[1] == "stapm_lim_mw") s = a[2]
+      else if (a[1] == "fast_lim_mw") f = a[2]
+    }
+    if (s ~ /^[0-9]+$/ && s >= 5000 && s <= 20000) print s
+    else if (f ~ /^[0-9]+$/ && f >= 5000) print f
+    else if (s ~ /^[0-9]+$/ && s >= 5000) print s
+  }')
+  case "$_mw" in
+    ''|*[!0-9]*) echo "" ;;
+    *)
+      if [ "$_mw" -gt 65000 ]; then
+        echo 65000
+      elif [ "$_mw" -lt 5000 ]; then
+        echo ""
+      else
+        echo "$_mw"
+      fi
+      ;;
+  esac
+}
+
+cpu_stapm_restore() {
+  [ -f "$STATE_DIR/cpu_stapm.profile" ] || return 0
+  orig=$(cat "$STATE_DIR/saved.stapm_mw" 2>/dev/null || true)
+  rm -f "$STATE_DIR/cpu_stapm.profile" "$STATE_DIR/saved.stapm_mw"
+  [ -x "$AMD_CPU_PM" ] || return 0
+  case "$orig" in ''|*[!0-9]*) orig=50000 ;; esac
+  [ "$orig" -lt 5000 ] && orig=5000
+  [ "$orig" -gt 65000 ] && orig=65000
+  "$AMD_CPU_PM" stapm "$orig" >/dev/null 2>&1 && say "cpu-pm: restored SMU STAPM/Fast/Slow=${orig}mW" || true
+}
+
+cpu_stapm_apply() {
+  # $1 = profile (save | dark | normal)
+  [ "$(conf_get cpu_stapm 0)" = 1 ] || return 0
+  [ -x "$AMD_CPU_PM" ] || return 0
+  prof="$1"
+  case "$prof" in
+    dark)   want=$(conf_get dark_stapm_mw 12000) ;;
+    save)   want=$(conf_get bat_stapm_mw 15000) ;;
+    *)      want=$(conf_get ac_stapm_mw 0) ;;
+  esac
+  case "$want" in ''|*[!0-9]*) return 0 ;; esac
+  if [ "$prof" = normal ] && [ "$want" = 0 ]; then
+    cpu_stapm_restore
+    return 0
+  fi
+  if [ "$want" -lt 5000 ] || [ "$want" -gt 65000 ]; then
+    say "cpu-pm: ignoring out-of-range STAPM target ${want}mW (profile=$prof, valid 5000..65000)"
+    return 0
+  fi
+  saved=""
+  if [ -f "$STATE_DIR/saved.stapm_mw" ]; then
+    saved=$(cat "$STATE_DIR/saved.stapm_mw" 2>/dev/null || true)
+  else
+    saved=$(cpu_stapm_read_hw_mw)
+    [ -n "$saved" ] || saved=50000
+  fi
+  case "$saved" in ''|*[!0-9]*) saved=50000 ;; esac
+  target="$want"
+  # In Save/Dark mode, never raise above an already-lower hardware/Fn+K Quiet limit
+  if [ "$prof" != normal ] && [ "$target" -gt "$saved" ]; then
+    target="$saved"
+  fi
+  prev=$(cat "$STATE_DIR/cpu_stapm.profile" 2>/dev/null || true)
+  [ "$prev" = "$prof $target" ] && return 0
+  prev_mw="${prev#* }"
+  if [ -n "$prev" ] && [ "$prev_mw" = "$target" ]; then
+    printf '%s %s\n' "$prof" "$target" > "$STATE_DIR/cpu_stapm.profile"
+    return 0
+  fi
+  if "$AMD_CPU_PM" stapm "$target" >/dev/null 2>&1; then
+    [ -f "$STATE_DIR/saved.stapm_mw" ] || printf '%s\n' "$saved" > "$STATE_DIR/saved.stapm_mw"
+    printf '%s %s\n' "$prof" "$target" > "$STATE_DIR/cpu_stapm.profile"
+    say "cpu-pm: SMU STAPM/Fast/Slow=${target}mW (profile=$prof, saved=${saved}mW)"
+  fi
+}
+
+profile_is_non_normal() {
+  [ -f "$1" ] || return 1
+  case "$(cat "$1" 2>/dev/null || true)" in
+    normal|'normal '*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
 # ---- State transitions ----
 applied_save_any() {
   [ -f "$STATE_DIR/saved.hz" ] || [ -f "$STATE_DIR/deferred.pids" ] || [ -f "$STATE_DIR/awdl.down" ] \
     || [ -f "$STATE_DIR/gpu_smu.profile" ] || [ -f "$STATE_DIR/saved.vbl_staged" ] \
     || [ -f "$STATE_DIR/saved.wait_spin_us" ] \
-    || [ -f "$STATE_DIR/cpu_epp.profile" ] || [ -f "$STATE_DIR/cpu_cppc_cap.pid" ]
+    || [ -f "$STATE_DIR/cpu_epp.profile" ] || [ -f "$STATE_DIR/cpu_cppc_cap.pid" ] \
+    || profile_is_non_normal "$STATE_DIR/cpu_cpb.profile" \
+    || profile_is_non_normal "$STATE_DIR/cpu_stapm.profile"
 }
 
 applied_any() {
   applied_save_any || [ -f "$STATE_DIR/saved.gpu_cg" ] || [ -f "$STATE_DIR/gpu_cg.kernel" ] \
     || [ -f "$STATE_DIR/gpu_gfxoff.profile" ] || [ -f "$STATE_DIR/gpu_ip_pg.on" ] \
     || [ -f "$STATE_DIR/dcn_lp.on" ] || [ -f "$STATE_DIR/dcn_pg.on" ] \
-    || [ -f "$STATE_DIR/drr.profile" ] || [ -f "$STATE_DIR/cpu_cc6.on" ]
+    || [ -f "$STATE_DIR/drr.profile" ] || [ -f "$STATE_DIR/cpu_cc6.on" ] \
+    || [ -f "$STATE_DIR/cpu_cpb.profile" ] || [ -f "$STATE_DIR/cpu_stapm.profile" ]
 }
 
 apply_save() {
   acquire_lock || return 0
-  # Lift dark CPPC/EPP throttle first so wake transitions (dark -> save) run at full Save speed
+  # Lift dark CPPC/EPP/CPB/STAPM throttle first so wake transitions (dark -> save) run at full Save speed
   cpu_cc6_apply
+  cpu_cpb_apply save
+  cpu_stapm_apply save
   cpu_epp_apply save
   cpu_cppc_cap_apply save
   gpu_cg_apply
@@ -885,10 +1028,12 @@ apply_dark() {
     defer_apply
     awdl_apply
   fi
-  # Apply tight dark CPPC/EPP throttle last so the shell commands above do not crawl at 1.1 GHz
+  # Apply tight dark CPU throttles last so the shell commands above do not crawl at 1.1 GHz
   cpu_cc6_apply
   cpu_epp_apply dark
   cpu_cppc_cap_apply dark
+  cpu_cpb_apply dark
+  cpu_stapm_apply dark
   set_state dark
   release_lock
 }
@@ -897,6 +1042,10 @@ restore_normal() {
   acquire_lock || return 0
   gpu_smu_restore
   cpu_cppc_cap_restore
+  cpu_cpb_apply normal
+  [ "$(conf_get cpu_cpb 0)" = 1 ] || cpu_cpb_restore
+  cpu_stapm_apply normal
+  [ "$(conf_get cpu_stapm 0)" = 1 ] || cpu_stapm_restore
   cpu_epp_restore
   vbl_restore
   wait_spin_apply normal
@@ -915,6 +1064,8 @@ restore_all() {
   acquire_lock || return 0
   gpu_smu_restore
   cpu_cppc_cap_restore
+  cpu_cpb_restore
+  cpu_stapm_restore
   cpu_epp_restore
   cpu_cc6_restore
   vbl_restore
@@ -982,6 +1133,12 @@ always_on_pending() {
   if [ "$(conf_get cpu_cc6 1)" = 1 ] && [ ! -f "$STATE_DIR/cpu_cc6.on" ]; then
     return 0
   fi
+  if [ "$(conf_get cpu_cpb 0)" = 1 ] && [ "$_mode" = normal ] && [ "$(conf_get ac_cpb 1)" = 0 ] && [ ! -f "$STATE_DIR/cpu_cpb.profile" ]; then
+    return 0
+  fi
+  if [ "$(conf_get cpu_stapm 0)" = 1 ] && [ "$_mode" = normal ] && [ "$(conf_get ac_stapm_mw 0)" != 0 ] && [ ! -f "$STATE_DIR/cpu_stapm.profile" ]; then
+    return 0
+  fi
   return 1
 }
 
@@ -994,6 +1151,10 @@ apply_always_on() {
   dcn_lp_apply
   drr_apply "$_prof"
   cpu_cc6_apply
+  if [ "$_prof" = normal ]; then
+    cpu_cpb_apply normal
+    cpu_stapm_apply normal
+  fi
 }
 
 start_boot_retry_if_needed() {
@@ -1057,9 +1218,10 @@ resync_after_hibernate() {
     # PhxBringup b44 restores CGPG, ip_cg, GFXOFF, and SMU 0x30/0x25/0x1B/0x1E/0x1D;
     # PhxAMDFB restores DSC120, dcn_pg, MSA ignore, DRR, Zero-Copy, and VBIOSSMC 0x07/0x15.
     # Clear caches for hardware registers NOT restored by nullarc after S4 power-off:
-    #   - AMDRyzenCPUPowerManagement CC6 / EPP / CPPC cap (BIOS resets CPU MSRs on cold wake)
+    #   - AMDRyzenCPUPowerManagement CC6 / EPP / CPPC cap / CPB / SMU STAPM (BIOS/EC resets on cold wake)
     #   - VBIOSSMC 0x08 (DeepSleep=100) via dcn_lp.on
-    rm -f "$STATE_DIR/cpu_cc6.on" "$STATE_DIR/cpu_epp.profile" "$STATE_DIR/dcn_lp.on"
+    rm -f "$STATE_DIR/cpu_cc6.on" "$STATE_DIR/cpu_epp.profile" "$STATE_DIR/cpu_cpb.profile" \
+          "$STATE_DIR/cpu_stapm.profile" "$STATE_DIR/saved.stapm_mw" "$STATE_DIR/dcn_lp.on"
     cpu_cppc_cap_restore
     release_lock
   fi
@@ -1159,8 +1321,9 @@ case "${1:-}" in
       echo "note: $STATE_DIR is not readable (re-run with sudo for live conf/state/log)"
     fi
     echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) hibernate_count=$(hibernate_count) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
-    echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1)"
+    echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1) cpu_cpb=$(conf_get cpu_cpb 0) cpu_stapm=$(conf_get cpu_stapm 0)"
     echo "smu_targets: save=$(conf_get bat_gfx_mhz 400)/$(conf_get bat_fclk_mhz 400)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
+    echo "cpu_thermal_targets: cpb(save=$(conf_get bat_cpb 0) dark=$(conf_get dark_cpb 0) ac=$(conf_get ac_cpb 1)) stapm_mw(save=$(conf_get bat_stapm_mw 15000) dark=$(conf_get dark_stapm_mw 12000) ac=$(conf_get ac_stapm_mw 0))"
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"
     [ -f "$STATE_DIR/saved.gpu_cg" ] && echo "gpu_cg_active=1 (orig=$(cat "$STATE_DIR/saved.gpu_cg") cur=$(phx_read_reg 0xec48 2>/dev/null || echo ?))"
     if sysctl -n debug.phx_gfxoff >/dev/null 2>&1; then
@@ -1181,6 +1344,8 @@ case "${1:-}" in
       [ -n "$_cpu_st" ] && echo "amd_cpu_pm: $_cpu_st" || echo "amd_cpu_pm: kext not loaded"
     fi
     [ -f "$STATE_DIR/cpu_cppc_cap.pid" ] && echo "cpu_cppc_cap: $(cat "$STATE_DIR/cpu_cppc_cap.pid")"
+    [ -f "$STATE_DIR/cpu_cpb.profile" ] && echo "cpu_cpb_profile=$(cat "$STATE_DIR/cpu_cpb.profile")"
+    [ -f "$STATE_DIR/cpu_stapm.profile" ] && echo "cpu_stapm_profile=$(cat "$STATE_DIR/cpu_stapm.profile") (saved_mw=$(cat "$STATE_DIR/saved.stapm_mw" 2>/dev/null || echo ?))"
     [ -f "$STATE_DIR/saved.hz" ] && echo "saved_hz=$(cat "$STATE_DIR/saved.hz")"
     [ -f "$STATE_DIR/awdl.down" ] && echo "awdl_down=1"
     if [ -f "$STATE_DIR/deferred.pids" ]; then

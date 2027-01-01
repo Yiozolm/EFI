@@ -367,6 +367,14 @@ dark_cppc_max=42
 bat_epp=240
 dark_epp=255
 ac_epp=0
+cpu_cpb=0
+bat_cpb=0
+dark_cpb=0
+ac_cpb=1
+cpu_stapm=0
+bat_stapm_mw=15000
+dark_stapm_mw=12000
+ac_stapm_mw=0
 EOF
     chmod 644 "$STATE_DIR/conf"
   else
@@ -384,7 +392,9 @@ EOF
       "ac_gfx_mhz=2700" "ac_fclk_mhz=1600" "ac_soc_mhz=1200" \
       "vbl_unstaged=1" "bat_wait_spin_us=10" "ac_wait_spin_us=50" "cpu_cc6=1" "cpu_epp=1" \
       "cpu_cppc_cap=1" "bat_cppc_min=16" "bat_cppc_max=75" "dark_cppc_max=42" \
-      "bat_epp=240" "dark_epp=255" "ac_epp=0"; do
+      "bat_epp=240" "dark_epp=255" "ac_epp=0" \
+      "cpu_cpb=0" "bat_cpb=0" "dark_cpb=0" "ac_cpb=1" \
+      "cpu_stapm=0" "bat_stapm_mw=15000" "dark_stapm_mw=12000" "ac_stapm_mw=0"; do
       k="${kv%%=*}"
       if ! grep -Eq "^[[:space:]]*${k}[[:space:]]*=" "$STATE_DIR/conf" 2>/dev/null; then
         printf '%s\n' "$kv" >> "$STATE_DIR/conf"
