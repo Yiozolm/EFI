@@ -1,10 +1,10 @@
-# Redmi Book Pro 15 2023 黑苹果下一阶段路线图与 `UniXNU` 架构参考手册（v2，已合并源码审阅）
+# Redmi Book Pro 15 2023 黑苹果下一阶段路线图与 `UniXNU` 架构参考手册（v2.1，已合并源码与真机审阅）
 
-> **更新日期：** 2027-01-01（v2：修正 HDMI 显存重叠/ODM 管线冲突、Photo Booth 三层诊断与 Vulkan 常量、Apple Family 空桩回归风险、`still-wallpaper.sh` 依据误读、`.metallib` 边界与 `_raw` 动态库依赖、GFXOFF 逐核/驻留率实验矩阵、`zc_flips` 锁存语义、暗屏收益估算及 `plugdeploy.sh` 配置覆盖风险）  
+> **更新日期：** 2027-01-01（v2.1：按真机实态修正 `NVMTLDriver.bundle` 实际加载路径与 `NVMTL_RELEASE=1` 行为、`nullarc` 本地工作区现状、GFXOFF 采样防污染与 `phx_gfxoff_us` 退出结算、`owner->_raw` 链接调用点、HDMI `fBase` CPU/MC 地址混用；v2 已合并 HDMI 重叠/ODM 冲突、Photo Booth 三层诊断与 Vulkan 常量、Apple Family 空桩风险、`still-wallpaper.sh` 现状、`.metallib` `_raw` 边界、`zc_flips` 锁存语义及暗屏收益估算）  
 > **目标主机：** Xiaomi Redmi Book Pro 15 2023（Ryzen 7 7840HS / Radeon 780M `1002:15BF` / 512 MiB UMA / 3200×2000 120 Hz eDP / macOS Tahoe 26.7.3 `25G342`）  
-> **代码基线：** `EFI` 分支 `nullarc-native-mode` @ `6dcb253` + `nullarc` 分支 `redmibook-15bf` @ `8dcda88`（`PhxBringup` build 44）  
+> **代码基线：** `EFI` 分支 `nullarc-native-mode` @ `6dcb253`（及本修订）+ `nullarc` 分支 `redmibook-15bf` @ `8dcda88`（`PhxBringup` build 44；**注意**：真机 `/Users/boyce/Downloads/nullarc` 工作区当前尚有 9 个文件的未提交本地改动，涉及 `NVMTLDevice.m` 等滚动 surface 停车优化，行号相对 `8dcda88` 偏移约 70–100 行，开工 P0 前请先单独 commit 或 stash 以保证回滚干净）  
 > **外部参考基线：** `lenzhang/UniXNU-xiaomipad8pro` @ `v1.3.7`（`413466e9b`，macOS 27.3.1 `26C91` + `DirectMetal v1.3.4`）  
-> **重要背景：** **RedmiBook 笔记本真机上仅克隆了 `EFI` 与 `nullarc` 两个仓库，本地没有 `UniXNU-xiaomipad8pro`。** 本文档将 `UniXNU` 可迁移的机制、macOS 行为契约与审阅核实的本机源码约束一并整理到精确的 `文件:行号`，供真机侧 Agent **零外部依赖、先诊断后改动、带完整回滚**地执行。
+> **重要背景：** **RedmiBook 笔记本真机上仅克隆了 `EFI` 与 `nullarc` 两个仓库，本地没有 `UniXNU-xiaomipad8pro`。** 本文档将 `UniXNU` 可迁移的机制、macOS 行为契约与审阅核实的本机源码/实机约束一并整理到精确的 `文件:行号`，供真机侧 Agent **零外部依赖、先诊断后改动、带完整回滚**地执行。
 
 ---
 
@@ -25,26 +25,32 @@
 
 `UniXNU-xiaomipad8pro` 采用 `GPL-2.0-or-later` / `BSD-2-Clause-Patent`（`DirectMetal` 为独立二进制包），而 `nullarc` 中 `src/phxaccel` 与 `src/nmplugin` 受 **PolyForm Noncommercial 1.0.0** 约束、`src/phxbringup` 为 `MIT / GPL-2.0-only`。真机侧编码时**只依据本文档整理的 macOS 行为规范、硬件寄存器规范与干净设计要求独立编写代码**，严禁跨许可证复制外部源码。
 
-### 0.3 用户态插件（`NVMTLDriver.bundle`）同样存在进不了桌面风险！双重备份与恢复 SOP
+### 0.3 用户态插件（`NVMTLDriver.bundle`）真机实际路径、`NVMTL_RELEASE=1` 约束与双重备份 SOP
 
-> **高危纠正：** `WindowServer` 直接加载 `NVMTLDriver.bundle`！用户态插件若引入崩溃、链接符号错误、错误的管线拒绝或清空了关键运行配置，**重启后同样会导致 `WindowServer` 反复崩溃、无法进入桌面**。此外，`nullarc/tools/phxctl/plugdeploy.sh:13` 执行的是 `printf '%b' "${1:-}" > $C`，**若未显式传入完整配置字符串，会直接清空覆写现有的 `nvrm610.conf`**！
+> **高危纠正（已于 2027-01-01 真机 `ioreg`/`lsof`/`strings` 实证）：**
+> 1. **真机实际加载路径为 `/Library/GPUBundles/NVMTLDriver.bundle`，并非 `PhxGPU/NVMTLDriver.bundle`！** 本机 `NMXAccel` 的 `"MetalPluginName"` 为 `"../../../Library/GPUBundles/NVMTLDriver"`，所有进程（含 `WindowServer`/`loginwindow`/`Finder`）实际映射 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver`（独立实体目录，**不是**指向 `PhxGPU` 的软链；`/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle` 存的是更早的旧二进制）。只有 `/Library/GPUBundles/nvmtl` 是软链 → `.../PhxGPU/nvmtl`（内含 `nvrm610.conf`，当前内容为 `NVMTL_WS_WAIT_INTERNAL=1`）。
+> 2. **严禁直接盲用 `nullarc/tools/phxctl/plugdeploy.sh`**：该脚本默认源路径写死为 `/Users/dripside/gpu/nmplugin/NVMTLDriver.new`，且只部署到 `PhxGPU/NVMTLDriver.bundle`（更新不到线上实际加载的 `/Library/GPUBundles/NVMTLDriver.bundle`），同时 `:13` 的 `printf '%b' "${1:-}" > $C` 若未传入完整配置行还会清空软链过去的 `nvrm610.conf`！
+> 3. **线上插件为 `NVMTL_RELEASE=1` 构建**：在 `NVMTL_RELEASE=1` 下，构造函数 `nvmtl_conf_knobs()`（`NVMTLObjects.m:85-93`）会 **`unsetenv` 清除所有 `NVMTL_*`/`NVK_*`/`NAK_*`/`NVRM_*` 环境变量**（只读 `/Library/GPUBundles/nvmtl/nvrm610.conf`），且 `nvlog()`（`NVMTLDevice.m:106-112`）**不写 `/tmp/nvmtl.log`**，仅将命中 `nvmtl_log_failure()` 的错误发往 `syslog`（`NullMoth:`）。需要抓取完整诊断日志时，须用 `NVMTL_RELEASE=0 ./build.sh <Vulkan-Headers-include-dir>`（注：本机默认 `$HOME/gpu/Vulkan-Headers/include` 不存在，须先备妥或传入真实路径）临时编译诊断版，验收转正时务必切回 `NVMTL_RELEASE=1`。
+> 4. **`WindowServer` 直接加载 `NVMTLDriver.bundle`**：插件若崩溃、链接符号错误或清空关键配置，重启后同样会导致无法进入桌面。
 
 每次改动 `src/nmplugin/` 时必须严格执行以下步骤：
-1. **部署前双重备份（二进制 + `nvrm610.conf`）**：
+1. **先确认工作区干净，并做部署前双重备份（实装二进制 + `nvrm610.conf`）**：
    ```bash
+   # 先确认 /Users/boyce/Downloads/nullarc 无未归档脏改动，再备份实装路径：
    TS=$(date +%Y%m%d-%H%M%S)
    sudo mkdir -p /Users/Shared/gpu/backup
-   sudo cp -p /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver \
+   sudo cp -p /Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver \
               /Users/Shared/gpu/backup/NVMTLDriver.$TS
-   sudo cp -p /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/PhxGPU/nvmtl/nvrm610.conf \
+   sudo cp -p /Library/GPUBundles/nvmtl/nvrm610.conf \
               /Users/Shared/gpu/backup/nvrm610.conf.$TS
    cat /Users/Shared/gpu/backup/nvrm610.conf.$TS
    ```
-2. **先进程级隔离验证，后重启验证 `WindowServer`**：
-   - 优先通过 `DYLD` / 独立 CLI 探针（如 `mtlprobe`、`clearprobe`）测试新编译产物；
-   - 调用 `plugdeploy.sh` 时**必须原样带上刚才读出的 `nvrm610.conf` 既有配置行**，部署后先不重启（此时已运行的 `WindowServer` 仍驻留旧版二进制，新启动的单个普通 App 如 TextEdit / Photo Booth 会加载新版），验证无崩溃、无渲染回退且 `nvrm610.conf` 内容正确后，再重启验证 `WindowServer`。
+2. **先进程级隔离验证，后原子替换并验证单 App，最后再重启验证 `WindowServer`**：
+   - 优先通过独立 CLI 探针（如 `mtlprobe`、`clearprobe`）测试新编译产物；
+   - 部署到 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/` 时采用“同目录临时文件 + `chown root:wheel` + `chmod 755` + `mv` 原子替换 + `codesign --force --sign - /Library/GPUBundles/NVMTLDriver.bundle` + `codesign --verify --strict`”，且**确认 `/Library/GPUBundles/nvmtl/nvrm610.conf` 保留原有 `NVMTL_WS_WAIT_INTERNAL=1` 等配置行**；
+   - 部署后先不重启（此时已运行的 `WindowServer` 仍驻留旧版二进制，新启动的单个普通 App 如 TextEdit / Photo Booth 会加载新版），验证无崩溃、无渲染回退后，再切回 `NVMTL_RELEASE=1` 构建重启验证 `WindowServer`。
 3. **故障恢复路径**（若重启后黑屏/卡登录）：
-   - 通过 SSH 或 macOS Recovery 终端将 `/Users/Shared/gpu/backup/NVMTLDriver.<TS>` 与 `nvrm610.conf.<TS>` 拷回原路径并执行 `codesign --force --sign - .../NVMTLDriver.bundle`；
+   - 通过 SSH 或 macOS Recovery 终端将 `/Users/Shared/gpu/backup/NVMTLDriver.<TS>` 与 `nvrm610.conf.<TS>` 拷回 `/Library/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver` 与 `/Library/GPUBundles/nvmtl/nvrm610.conf`，并执行 `codesign --force --sign - /Library/GPUBundles/NVMTLDriver.bundle`；
    - 或创建 `sudo touch /Users/Shared/gpu/phxboot-off` 临时退回固件 GOP 帧缓冲进系统排障。
 
 ---
@@ -71,16 +77,17 @@
      - (MTLTextureUsage)usage { if (_usage) return (MTLTextureUsage)_usage; if (_parent) return [_parent usage]; return MTLTextureUsageShaderRead; }
      ```
    - 若上游框架（如 `CVMetalTextureCache`）以 `MTLTextureUsageUnknown`（`0`）创建纹理，`_usage` 为 `0` 时 `-[NVMTLTexture usage]` 仅回报 `ShaderRead`，`CIRenderDestination` 在前置校验 `texture.usage & MTLTextureUsageShaderWrite` 时就会直接拒绝渲染！
-2. **假设 B — `IOSurface` 导入路径的 `linearTilingFeatures` 剥离或缓存复用未升级 `stex`**：
-   - 相机与合成帧常走 `nullarc/src/nmplugin/NVMTLDevice.m:1026`（`newTextureWithDescriptor:iosurface:plane:`）→ `:940`（`nvmtl_vk_image_create_buffer_alias`）：
+2. **假设 B — 单平面 `IOSurface` 导入路径的 `linearTilingFeatures` 剥离或缓存复用未升级 `stex`**：
+   - 相机与合成帧常走 `nullarc/src/nmplugin/NVMTLDevice.m`（`newTextureWithDescriptor:iosurface:plane:` → `nvmtl_surface_image_create` → `nvmtl_vk_image_create_buffer_alias`）：
+     - **多平面分流前提**：若相机 `IOSurface` 为多平面格式（如 `420v`/`420f`，`IOSurfaceGetPlaneCount(surf) > 1`），`nvmtl_surface_image_create` 会直接跳过 `hostOn` 线性别名、走私有 `optimal` 图回退（且对支持 storage 的格式自动设 `stex = 1`）；只有**单平面**格式才会命中 `hostOn` 线性别名路径；
      - **线性特征剥离**：`nullarc/src/nmplugin/nvmtl_vk.c:7607-7615` 依据 **`fp.linearTilingFeatures`** 检查 `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`（若不满足会打印 `buffer texture: VkFormat %u linear features 0x%x drop ShaderWrite`，置 `out->storage = 0`）；
-     - **首轮缓存命中漏升级**：`NVMTLDevice.m:1049` 的 `cache` 键（`surfID/plane/wxh/pixelFormat/ropt/fbo`）**不包含 `d.usage`**，且 `:940` 的 host-import 路径不像 `:977` 私有图回退那样默认尝试置 `stex = 1`。若第一个读取该 `IOSurface` 的 wrapper 以 `wantStex = 0` 建了缓存，随后 `CIRenderDestination` 以 `wantStex = 1` 命中 `:1055` 时，虽然 `alias->_usage = d.usage` 对外声称支持 `ShaderWrite`，但底层 `backing->_i.storage` 仍是 `0`！
+     - **首轮缓存命中漏升级**：`nvmtlNewSurfaceTexture:` 的 `cache` 键（`surfID/plane/wxh/pixelFormat/ropt/fbo`）**不包含 `d.usage`**，且 `hostOn` 路径不像私有图回退那样默认尝试置 `stex = 1`。若第一个读取该 `IOSurface` 的 wrapper 以 `wantStex = 0` 建了缓存，随后 `CIRenderDestination` 以 `wantStex = 1` 命中缓存时，虽然 `alias->_usage = d.usage` 对外声称支持 `ShaderWrite`，但底层 `backing->_i.storage` 仍是 `0`！
 3. **假设 C — 常规 `optimal` 纹理路径（如 sRGB 目标）无法建 Vulkan storage image**：
    - `NVMTLDevice.m:867-881` → `nvmtl_vk.c:1945`（`nvmtl_vk_format_is_storage(vkfmt)` 检查 `optimalTilingFeatures`）：Vulkan 中所有 `*_SRGB` 格式均不含 `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT`，创建后会打印 `pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST`。
 
 #### 执行步骤与精确技术约束
-- **Step 1（纯诊断取证）**：
-  - 启动 Photo Booth 抓取现有 `nvlog`（检查是否已出现 `drop ShaderWrite` 或 `shader writes to it will be LOST`），并在 `newTextureWithDescriptor:` 与 `nvmtlNewSurfaceTexture:` 补充/核对 Photo Booth 进程内的精确参数：**路径（`normal` vs `iosurface:host` vs `iosurface:private`）、`d.pixelFormat`、请求的 `d.usage`、返回的 `t.usage`、`t->_stex`（`_i.storage`）**，以及 `CIRenderDestination` 的具体报错文本。
+- **Step 1（纯诊断取证，注意 `NVMTL_RELEASE=0`）**：
+  - 因线上插件为 `NVMTL_RELEASE=1`（不写 `/tmp/nvmtl.log` 且过滤常规 `nvlog`），先检查 `syslog` 中是否已有 `NullMoth:` 报错，再按 §0.3 SOP 编译临时 **`NVMTL_RELEASE=0`** 诊断版（无需重启，仅新启动 Photo Booth 即可加载新版）抓取完整 `nvlog`，记录 Photo Booth 进程内的精确参数：**路径（`normal` vs `iosurface:host` vs `iosurface:private`）、`IOSurfaceGetPlaneCount(surf)`、`d.pixelFormat`、请求的 `d.usage`、返回的 `t.usage`、`t->_stex`（`_i.storage`）**，以及 `CIRenderDestination` 的具体报错文本。
 - **Step 2（按命中的真实层级修复，注意两处关键 Vulkan 规范修正）**：
   - 若命中 **假设 A**：核对 `d.usage == MTLTextureUsageUnknown (0)` 时 Apple 原生 Metal 的 `texture.usage` 返回约定与底层默认 `wantStex` 行为。
   - 若命中 **假设 B**：检查 `:940` host-import 线性别名是否因 `linearTilingFeatures` 丢失 `ShaderWrite`（若是，对请求 `ShaderWrite` 或缓存共享的 `IOSurface` 需走支持 `STORAGE_IMAGE_BIT` 的私有 `optimal` 图 GPU 拷入拷出，或在 `:940` 支持线性 storage 时像 `:977` 一样预先开启 `stex`）。
@@ -104,12 +111,13 @@
 1. **冷启动全量哈希仍在**：首次遇到未记录 `lk1-*.bin` 的库文件时，`NVMTLLibraryLoad.m:1111` 仍会调用 `nvmtl_lib_sha256(lib)` 顺序读取全部字节计算 SHA-256；因此 `mmap` 省页主要体现在 **`lk1`（首尾 64 KiB `nvmtl_lk1_edge`）与磁盘索引 `idx` 已命中后的热启动**，以及内核内存紧张时对干净文件页的回收能力。
 2. **`NSDataReadingMappedIfSafe` 是提示（hint）而非强制保证**：Apple Foundation 文档规定 `MappedIfSafe` 仅在系统判定安全（本地非压缩常规文件等；注意 macOS 系统卷大量文件带 APFS `UF_COMPRESSED` `decmpfs` 透明压缩！）时才真正走 `mmap`，不能想当然认为改动后必然 0 Dirty，**一切以真机 `vmmap` 实测为准**。
 3. **LRU 计费机制澄清**：`nvmtl_translate_metallib_k`（`NVMTLLibraryLoad.m:1151-1179`）对 `NVMTLLazyAirs` 已按 `blobBytes * 8` 放大计费，并设有最多 `16` 个库的 LRU 淘汰上限；真实可优化的空间在于：**当 `lib.length` 远大于 `blobBytes`（如 fat 多架构容器或含大量无关段）时，在被 16 项 LRU 淘汰前，存活项仍会钉住整块外层 `lib`**。
-4. **严禁破坏 `NVMTLDynamicLibrary` 对 `_lib->_raw` 的硬依赖！**
-   - `NVMTLLibraryLoad.m:2341-2369` 中，`-[NVMTLDynamicLibrary serializeToURL:error:]`、`-[NVMTLDynamicLibrary airData]` 以及 `nvmtl_new_dylib()`（校验 `l->_raw` 的 `"MTLB"` 魔数与 `b[0x0A] == 2` 动态库类型并解析 `nvmtl_mtlb_dynamic`）**全部直接读取 `_lib->_raw`**！
-   - 因此**绝不能简单把 `newLibraryWithURL:` 的 `lib->_raw = d` 删掉改成 `_rawPath`**！若对大体积普通库做紧凑切片（当 `blobBytes << lib.length` 时把有效 AIR blobs 拷入独立紧凑缓冲以释放外层大 `lib`），必须先检查 `b[0x0A] != 2`（非动态库），或者在 `_raw` 为空且 `serializeToURL:` / `airData` / `nvmtl_new_dylib` 被调用时能从 `_rawPath` 透明回读原始字节。
+4. **严禁破坏 `NVMTLDynamicLibrary` 与动态库链接对 `_lib->_raw` 的全部 4 处硬依赖！**
+   - `NVMTLLibraryLoad.m:2341-2369` 中，`-[NVMTLDynamicLibrary serializeToURL:error:]`、`-[NVMTLDynamicLibrary airData]`、`nvmtl_new_dylib()`（校验 `l->_raw` 的 `"MTLB"` 魔数与 `b[0x0A] == 2` 并解析 `nvmtl_mtlb_dynamic`），以及 **`NVMTLLibraryLoad.m:1961`（普通库链接导入动态库时调用 `nvmtl_mtlb_dynamic(owner->_raw, NULL, &imports)`）**，**共 4 处直接读取 `_lib->_raw`**！
+   - 此外，`nvmtlLibraryFromPath:`（`NVMTLDevice.m`）目前只保存了 `lib->_rawPath` 而未设 `_raw`，且 `NVMTLLibraryLoad.m` 尚未实现从 `_rawPath` 回读的逻辑。
+   - 因此**绝不能简单把 `newLibraryWithURL:` 的 `lib->_raw = d` 删掉改成 `_rawPath`**！若对大体积普通库做紧凑切片（当 `blobBytes << lib.length` 时把有效 AIR blobs 拷入独立紧凑缓冲以释放外层大 `lib`），必须在上述全部 4 处统一改为辅助函数 `nvmtl_lib_raw_bytes(NVMTLLibrary *)`（优先返回 `_raw`，为空时按 `_rawPath` 懒加载回读），或先检查非动态库且无动态导入表后再释放 `_raw`。
 
 #### 执行步骤
-1. **先测真机基线（不改代码）**：在 Tahoe 26.7.3 上记录 `WindowServer`、Safari、TextEdit、Photos 实际触发的 `library index:` 日志中的 `bytes=` 与 `blobBytes`，并用 `vmmap -summary <PID>` 记录当前 `MALLOC` Dirty 与 `mapped file` 基线（看 x86_64 Tahoe 系统 `.metallib` 是否同样存在百兆级 fat 容器）。
+1. **先测真机基线（不改代码）**：在 Tahoe 26.7.3 上用 `vmmap -summary <PID>` 记录 `WindowServer`、Safari、TextEdit、Photos 当前 `MALLOC` Dirty 与 `mapped file` 基线；如需采集 `library index:` 中的 `bytes=` 与 `blobBytes`（`NVMTL_RELEASE=1` 不输出该日志），可用临时 `NVMTL_RELEASE=0` 诊断版对非关键 App 或独立探针采样，核实 x86_64 Tahoe 系统 `.metallib` 是否同样存在百兆级 fat 容器。
 2. **分步实施与 A/B 验证**：
    - 先对本地文件路径启用 `NSDataReadingMappedIfSafe`，复测热启动耗时与 `vmmap` Dirty/Clean 变化（确认 APFS 压缩卷下的真实映射效果）；
    - 若实测确实存在 `lib.length >> blobBytes` 的大容器驻留，再为非动态库（保留 `MTLLibraryTypeDynamic` `_raw` 完整兼容与单测）实现磁盘索引命中后的紧凑缓冲切片（或 `pread` 目标偏移区间）。
@@ -126,7 +134,7 @@
      ```
      **目前是完全空的桩函数！** 而 `UniXNU`（`gpu-userspace.md:1369`）已实证：一旦向系统报告 `Apple4+ = YES`，`WindowServer`（QuartzCore 背景毛玻璃）会立即启用 `32×32` compute imageblock 模糊核并调用 `setImageblockWidth:height:`；空桩会导致该核按 `1×1` 范围运行，**桌面毛玻璃直接变成品红色块**！
   2. **框架不会普遍自动回退**：许多 Apple 私有框架一旦看到 `supportsFamily:Apple7 == YES`，会直接选用 Tile Shader / Raster Order Group / Imageblock / SIMD Matrix 路径，管线创建返回 `nil` 时往往直接断言崩溃或黑屏，并不会退回 `Mac2` 路径。
-- **硬性规则**：**保持 `NVMTLDevice.m:2058` 现有 `supportsFamily:` 返回值不变**。未来若为特定计算框架（如 `llama.cpp` / `ggml`）探索 Apple Family，必须先完成 `setImageblockWidth:height:` 等能力补齐与逐项 selector 审计，并严格门控在默认关闭的环境变量（如 `NVMTL_EXP_APPLE_FAMILY`）下按单进程实验。
+- **硬性规则**：**保持 `NVMTLDevice.m` 现有 `supportsFamily:` 返回值不变**。未来若为特定计算框架（如 `llama.cpp` / `ggml`）探索 Apple Family，必须先完成 `setImageblockWidth:height:` 等能力补齐与逐项 selector 审计，并严格门控在默认关闭的开关下按单进程实验（**注意**：`NVMTL_RELEASE=1` 会清除 `NVMTL_*` 环境变量，因此单进程门控须在 `NVMTL_RELEASE=0` 下通过环境变量测试，或在 `/Library/GPUBundles/nvmtl/nvrm610.conf` 中参考 `NVMTL_NVENCVT` 实现按进程名白名单，严禁全局开启）。
 
 ---
 
@@ -137,16 +145,19 @@
 `nullarc/BUGS.md`（B-73）记录电池静置开启 GFXOFF 后 GPU 省 `0.47 W`，但 CPU 与其余部分多耗 `0.8 W`、Core 0/1 C0 升高。在通过实验定位因果前，必须先补齐以下 **3 个观测缺口**：
 1. **`amd-cpu-pm pmtable` 默认未打印逐核 C0/CC6 与 `0x370` GFXOFF 驻留率**：
    - `EFI/Tools/power/amd-cpu-pm.c:324-345` 虽然已在循环里从 PM Table `0x004C0007` 缓冲区读出了 8 个核心各自的 C0（`0x8E4 + i*4`）、C1（`0x904 + i*4`）、CC6（`0x924 + i*4`），但最终 `printf` 只输出了 `c0_sum / 8.0f` 平均值，看不见 Core 0/1 与 Core 2..7 的分化；且尚未打印偏移 **`0x370`**（硬件实际 GFXOFF 驻留百分比）。
-   - **前置小改动**：先在 `Tools/power/amd-cpu-pm.c` 的 `cmd_pmtable` 中追加输出 `gfxoff_pct`（`pm_f32(buf, 0x370)`）以及 8 核明细行（例如 `core_c0: c0=%.1f%% c1=%.1f%% ... c7=%.1f%%` 和 `core_cc6: ...`）。
-2. **`debug.phx_gfxoff_active` 不代表硬件实际断电驻留**：
-   - `nullarc/src/phxbringup/PhxBringup.cpp:1467` 只要 SMU 对 `PHX_PPSMC_AllowGfxOff` 返回 `resp == 1` 就置 `gGfxOffActive = 1`。即使 SMU 接受了请求，GPU 也可能被内部条件挡住未真正进 GFXOFF；同时，若把 `delay_ms` 调到 `3000` 后观察到 `entries/exits` 增量为 `0`，既可能是“一直睡在 GFXOFF 里”，也可能是“每 <3 s 就有一次提交导致**一次都没进过 GFXOFF**”！因此**必须以 PM Table `0x370` 硬件驻留率 + `phx_gfxoff_us` 累计微秒数共同判定**。
-3. **固定无关变量**：第一轮全程固定 `debug.phx_gfxoff_drain_us = 0`，且在每次采样前的静置窗口（≥15 s）内**严禁读取任何 GC 范围 MMIO 寄存器**（读 GC 寄存器会触发 `gfxOffDisallow()` 人为唤醒 GPU）。
+   - **前置小改动**：先在 `Tools/power/amd-cpu-pm.c` 的 `cmd_pmtable` 中追加输出 `gfxoff_pct`（`pm_f32(buf, 0x370)`）以及 8 核明细行（例如 `core_c0: c0=%.1f%% c1=%.1f%% ... c7=%.1f%%` 和 `core_cc6: ...`），**同时保持原有 6 行输出与键名不变**，以免破坏 `phase0d-probe.sh` 与 `battery-saver-agent.sh` 的既有正则解析。
+2. **`debug.phx_gfxoff_active` 与 `debug.phx_gfxoff_us` 各自的观测陷阱**：
+   - `nullarc/src/phxbringup/PhxBringup.cpp:1467` 只要 SMU 对 `PHX_PPSMC_AllowGfxOff` 返回 `resp == 1` 就置 `gGfxOffActive = 1`。即使 SMU 接受了请求，GPU 也可能被内部条件挡住未真正进 GFXOFF；
+   - **关键源码约束**：`PhxBringup.cpp:1363-1365` 仅在 **`gfxOffDisallow()` 退出 GFXOFF 时**才累加 `gGfxOffUs`！因此在组 C（`delay_ms = 3000`）若 GPU 整整 60 s 一直睡在 GFXOFF 里一次未醒，`entries`/`exits` 与 **`phx_gfxoff_us` 增量都会是 `0`**；相反，若每 <3 s 就有提交导致一次没进过，`entries`/`exits`/`phx_gfxoff_us` 也都是 `0`！因此**必须以 PM Table `0x370` 硬件驻留率 + `debug.phx_gfxoff_active` 状态共同判定**（如需精确核对 `phx_gfxoff_us`，在 60 s 窗口采样结束后再 `sysctl -w debug.phx_gfxoff=0` 触发一次退出结算）。
+3. **固定无关变量与防采样污染（两条硬禁令）**：
+   - 第一轮全程固定 `debug.phx_gfxoff_drain_us = 0`，并先确认 `/private/var/db/redmibook-power/conf` 中 **`gpu_gfxoff=0`**（避免 `com.redmibook.battery-saver` 在电源/暗屏切换、尤其是组 D `pmset displaysleepnow` 时调用 `apply_dark()` 将 `debug.phx_gfxoff_delay_ms` 强行覆写为 `50` 并打开 `phx_gfxoff=1`）；
+   - **严禁在采样窗口内执行 `sudo bash Tools/power/power-audit.sh` 或任何 GC 范围 MMIO 读取！** `power-audit.sh:104` 会运行 `phxctl regs 0x16600 0xec48 0xee6b`（`0xec48`/`0xee6b` 属 GC/RLC 寄存器，直接触发 `gfxOffDisallow()` 人为唤醒 GPU），且会运行 `top`/`powermetrics`/`log show` 干扰静置功耗。采样必须改用**无 GC MMIO 读取的轻量脚本**（如扩展后的 `Tools/power/phase0d-probe.sh`，只读 `AppleSmartBattery` + `amd-cpu-pm pmtable --nowait` + `sysctl`）。
 
 ### 3.2 第一轮免重启四组实验矩阵（电池态，50% 固定亮度，静置桌面）
 
 | 组别 | `phx_gfxoff` | `phx_gfxoff_delay_ms` | 场景说明 | 必须同步采集的 6 项指标（每组静置 60 s 采样 3 次） |
 | :-: | :-: | :-: | :--- | :--- |
-| **A** | `0` | — | 关闭基线 | ① `gfxoff_entries` / `exits` 增量与 `phx_gfxoff_us` 增量；<br>② PM Table `0x370`（真实硬件 GFXOFF %）；<br>③ PM Table `0x8E4`/`0x8E8`（Core 0/1 C0%）与 `0x8EC..0x900`（Core 2..7 C0%）；<br>④ PM Table `0x924`/`0x928`（Core 0/1 CC6%）；<br>⑤ PM Table `socket` / `cores` / `noncore` 瓦数；<br>⑥ 电池整机放电瓦数（`power-audit` / 库仑计）。 |
+| **A** | `0` | — | 关闭基线 | ① `gfxoff_active` 及 `entries`/`exits` 增量（窗口结束后切一次 `phx_gfxoff=0` 再读 `phx_gfxoff_us` 增量）；<br>② PM Table `0x370`（真实硬件 GFXOFF %）；<br>③ PM Table `0x8E4`/`0x8E8`（Core 0/1 C0%）与 `0x8EC..0x900`（Core 2..7 C0%）；<br>④ PM Table `0x924`/`0x928`（Core 0/1 CC6%）；<br>⑤ PM Table `socket` / `cores` / `noncore` 瓦数；<br>⑥ 电池整机放电瓦数（`AppleSmartBattery` 实时瓦数 + 库仑计，**使用扩展版 `phase0d-probe.sh`，严禁跑 `power-audit.sh`**）。 |
 | **B** | `1` | `100` | 高频进出复现组 | 同上（核实 `entries/s` 频率与 Core 0/1 C0 升高幅度） |
 | **C** | `1` | `3000`（参考 `UniXNU` `W-404a` 亮屏长门限） | 低频进出对照 | 同上（**先看 `0x370` 是否 >80%**：若 `0x370 ≈ 0%` 说明桌面后台 <3s 就有 GPU 提交；若 `0x370 > 80%` 且 `entries` 极少，对比此时 Core 0/1 C0 是回落正常还是依然 ~90%） |
 | **D** | 亮屏 `0` / 暗屏 `1` | `100` | 仅灭屏开启组 | `pmset displaysleepnow` 灭屏稳定 60 s 后采集上述 6 项，对比暗屏下 `phx_gfxoff=0` vs `1` 的**真实净整机瓦数** |
@@ -220,16 +231,17 @@
 
 在接入 DMUB 与外接模式集之前，`nullarc/src/phxaccel/accel/phxfb.cpp` 现有的实验性 `PhxHDMIHead` 存在 **比 B-70 更严重的显存踩踏与管线冲突**，必须把以下三项作为硬性前置条件一并解决：
 
-1. **前置条件 1 — 消除 `+16 MiB` 物理帧缓冲与内屏 3.2K GOP 帧缓冲的直接重叠（致命）**：
-   - `phxfb.cpp:2040-2048`（`PhxHDMIHead::start`）直接在 `fBase + 0x01000000ull`（`+16 MiB`）映射 16 MiB 缓冲并把 `1920×1080×4`（**`16.00–23.91 MiB`**）写满测试色 `0xFF102030`！
+1. **前置条件 1 — 消除 `+16 MiB` 物理帧缓冲重叠与 CPU/GPU 地址空间混用（双重致命 Bug）**：
+   - `phxfb.cpp:2040-2048`（`PhxHDMIHead::start`）直接在 `fBase + 0x01000000ull`（`+16 MiB`）映射 16 MiB 缓冲并把 `1920×1080×4`（**`16.00–23.91 MiB`**）写满测试色 `0xFF102030`；
+   - **更严重的是地址空间混用**：`phxfb.cpp:2021-2023`（`PhxHDMIHead::enableHdmiHw`）直接将 `phys1 = (uint64_t)fBase + 0x01000000ull` 写入 DCN `HUBP1` 表面地址寄存器（`0x34c0 + 0x5c0 + 0x60b/a`）——但 `phxfb.cpp:2569` 的 `fBase` 是 **CPU 物理 BAR0/GOP 地址**，而非内屏 `zcProgramFlipLocked()` 使用的 **GPU MC / DCN GART 地址**（`phx-fb-mc-base = 0x80_0000_0000` 起）！
    - 而在 RedmiBook 上，内屏 `3200×2000×4 = 25,600,000 B` 原生 GOP 帧缓冲占用 **`0.00–24.41 MiB`**（`+26 MiB` `0x01A00000` 起紧接着就是 PSP Ring、74 MiB TMR 与 IH Ring 等控制区）：
 
      | 区域 | 相对 `fBase` 偏移范围 | 冲突情况 |
      | :--- | :--- | :--- |
      | 内屏 3200×2000×4 GOP 帧缓冲 | `0.00 – 24.41 MiB` | **被 HDMI 1080p 缓冲（`16.00 – 23.91 MiB`）100% 重叠覆盖！**（息屏 `zcReturnHomeLocked` 或回退 GOP 时直接踩坏内屏） |
-     | `PhxHDMIHead` 硬编码扫描区 | `16.00 – 32.00 MiB`（写 `16.00 – 23.91 MiB`） | 低半段踩内屏 GOP FB，高半段（`26.00 – 32.00 MiB`）侵入 **`+0x01A00000` PSP Ring / TMR 控制区**！ |
+     | `PhxHDMIHead` 硬编码扫描区 | `16.00 – 32.00 MiB`（写 `16.00 – 23.91 MiB`） | 低半段踩内屏 GOP FB，高半段（`26.00 – 32.00 MiB`）侵入 **`+0x01A00000` PSP Ring / TMR 控制区**；且 `enableHdmiHw()` 将 CPU 物理地址 `fBase` 直接当 GPU MC 地址写入 `HUBP1`！ |
 
-   - **修法**：彻底废弃硬编码 `fBase + 0x01000000ull`！外接头扫描缓冲必须要么像内屏 Zero-Copy 一样分配在系统内存并通过独立 DCN GART 槽位映射，要么在 carve-out 中做严格的地址区间校验（避开 `0..phx-bootfb-bytes` 与全部 `PhxBringup` PSP/TMR/FW/Queue/IH 占用区）。
+   - **修法**：彻底废弃硬编码 `fBase + 0x01000000ull` 及把 CPU 物理地址直接写给 `HUBP` 的做法！外接头扫描缓冲必须像内屏 Zero-Copy 一样分配在系统内存并通过独立 DCN GART 槽位映射，或在 carve-out 中做严格的地址区间校验并正确转换到 `phx-fb-mc-base` GPU MC 地址空间（避开 `0..phx-bootfb-bytes` 与全部 `PhxBringup` PSP/TMR/FW/Queue/IH 占用区）。
 2. **前置条件 2 — DCN Pipe 资源分配与 ODM 2:1 冲突仲裁**：
    - `phxfb.cpp:1194`（`zcProgramFlipLocked`）表明内屏 3200×2000 @ 120 Hz 在 **ODM 2:1** 下已同时占用 **pipe 0（`HUBP0/DPP0`）与 pipe 1（`HUBP1/DPP1`）**，而现有 `PhxHDMIHead` 也试图驱动 pipe 1！
    - **修法**：必须规划明确的 DCN 3.1.4 多头管线分配器——外接头改走空闲的 **pipe 2（`HUBP2/DPP2` + `OTG1`）**，或在外接激活且管线不足时按受控序列将内屏切至单管线（如 60 Hz 单管线）后再释放 pipe 1。
@@ -248,12 +260,12 @@
 
 | 优先级 | 任务编号与名称 | 涉及仓库 | 前置门禁与验收标准 |
 | :-: | :--- | :---: | :--- |
-| **P0** | **1. Photo Booth `ShaderWrite` 根因定位与修复**（§2.1） | `nullarc` | 严格备份 `NVMTLDriver` + `nvrm610.conf`；先打印 `usage`/`storage`/路径取证，区分 A/B/C 层后修复；若走双视图须用 `0x00000100`、显式剥离默认视图 storage 位并验证 sRGB 色彩正确性 |
-| **P0** | **2. `.metallib` 容器基线测量与映射优化**（§2.2） | `nullarc` | 先测 Tahoe 实机容器体积、冷/热耗时与 `vmmap` 基线；实施 `MappedIfSafe` / 非动态库紧凑切片，**100% 保留 `NVMTLDynamicLibrary` 对 `_raw` 的兼容** |
-| **P1** | **3. B-73 GFXOFF 四组严谨实验矩阵**（§3） | `EFI` (`amd-cpu-pm`) + 实测 | 先给 `amd-cpu-pm pmtable` 补齐 `0x370` GFXOFF% 与 8 核逐核 C0/CC6 输出；固定 `drain_us=0` 跑完 A/B/C/D 四组；视组 C 结果决定是否单跑第二轮 `-amdnoidle` |
+| **P0** | **1. Photo Booth `ShaderWrite` 根因定位与修复**（§2.1） | `nullarc` | 先清理/归档 `nullarc` 本地脏改动，备份 `/Library/GPUBundles/NVMTLDriver.bundle` + `nvrm610.conf`；用临时 `NVMTL_RELEASE=0` 版打印 `planeCount`/`usage`/`storage`/路径取证，区分 A/B/C 层后以 `NVMTL_RELEASE=1` 交付；若走双视图须用 `0x00000100`、显式剥离默认视图 storage 位并验证 sRGB 色彩正确性 |
+| **P0** | **2. `.metallib` 容器基线测量与映射优化**（§2.2） | `nullarc` | 先测 Tahoe 实机 `vmmap` 基线（及临时 `NVMTL_RELEASE=0` 版 `library index:` 体积）；实施 `MappedIfSafe` / 非动态库紧凑切片，**100% 保留 `NVMTLDynamicLibrary`（`:2341-2369`）与链接导入（`:1961`）全部 4 处 `_raw` 兼容** |
+| **P1** | **3. B-73 GFXOFF 四组严谨实验矩阵**（§3） | `EFI` (`amd-cpu-pm`) + 实测 | 先给 `amd-cpu-pm pmtable` 追加 `0x370` GFXOFF% 与 8 核逐核 C0/CC6（保留原 6 行格式）；确认 `conf` 为 `gpu_gfxoff=0`、固定 `drain_us=0`、**禁跑 `power-audit.sh`**，用轻量采样跑完 A/B/C/D 四组（`0x370` + `active` + 窗口末退出结算 `phx_gfxoff_us`）；视组 C 结果决定是否单跑第二轮 `-amdnoidle` |
 | **P1** | **4. `PhxAMDFB` `FlipTrace` 锁存追踪环与 DRR 核查**（§4） | `nullarc` | 先建 256 槽环（区分提交、HUBP 硬件锁存、VBlank、丢弃/重复帧与 `fence/wrote/wrote_end` 在屏被写检测），再实测电池 60 Hz / 插电 120 Hz 真实帧率与日志干净度 |
 | **P1** | **5. 暗屏 Stage 1（保留 ODM/DSC/链路/2 Hz VBL + `Pre-Lit`）**（§5） | `nullarc` | 独立 `sysctl` 默认关；ODM 双段 DPG 黑屏 + 停 `HUBP0/1` 取数 + `Pre-Lit` 唤醒（含超时点亮兜底）；通过 20 次息屏唤醒 + 5 min 长暗屏门禁并实测净省电瓦数 |
 | **P2** | **6. 静态壁纸回退调查**（§6.1） | `EFI` | 仅在实测发生回退时修改迁移键/系统 Store，且必须同步补齐 `still-wallpaper.sh --restore` 备份恢复 |
 | **P2** | **7. `GPP8/NVME` 启动盘 ASPM L1.2 两步验证**（§6.2） | `EFI` | 备妥应急 U 盘 EFI，用 `sync-esp-pcie-pm.sh --nvme-step1` → `--nvme-step2` 隔离验证 |
-| **P2** | **8. 外接显示器 HDMI / Type-C DP**（§7.1） | `nullarc` | 先解决 `+16 MiB` 显存重叠、ODM 2:1 pipe 0/1 资源冲突（迁往 pipe 2 / `OTG1`）与 B-70 DCN PG 豁免三大前置条件 |
+| **P2** | **8. 外接显示器 HDMI / Type-C DP**（§7.1） | `nullarc` | 先解决 `+16 MiB` 显存重叠、CPU BAR0 `fBase` 误写 GPU MC 寄存器、ODM 2:1 pipe 0/1 冲突（迁往 pipe 2 / `OTG1`）与 B-70 DCN PG 豁免三大前置条件 |
 | **储备** | **9. VCN 4.0.2 硬件视频编解码**（§7.2） | `nullarc` | 维持暂缓；未来仅在重度剪辑/录屏需求下按 RADV Vulkan Video + `VTDecoderXPCService` 路线评估 |

@@ -30,7 +30,7 @@
 #       awdl=0          # opt-in (1): bring awdl0 down in Save mode (if AWDL causes >250 wakeups/s)
 #       lw_audiomxd=1   # stop spinning audiomxd ONLY while nobody is logged in; SIGCONT on login
 #       gpu_cg=1        # enable GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG (build 36) or 0xec48 fallback
-#       gpu_gfxoff=1    # enable kernel-managed GC 11.0.1 GFXOFF (requires PhxBringup build 36+)
+#       gpu_gfxoff=0    # opt-in (1): kernel-managed GC 11.0.1 GFXOFF (default 0 pending B-73 Core 0/1 C0 audit)
 #       ac_gfxoff=1     # keep GFXOFF enabled on AC as well (delay=ac_gfxoff_delay_ms)
 #       ac_gfxoff_delay_ms=80   # AC idle debounce before AllowGfxOff
 #       bat_gfxoff_delay_ms=50  # Battery/Save idle debounce before AllowGfxOff
@@ -469,7 +469,7 @@ gpu_cg_restore() {
 # ---- 5b. Kernel-managed GFXOFF (PhxBringup build 36+) ----
 gpu_gfxoff_apply() {
   # $1 = profile (normal | save | dark)
-  [ "$(conf_get gpu_gfxoff 1)" = 1 ] || return 0
+  [ "$(conf_get gpu_gfxoff 0)" = 1 ] || return 0
   cur=$(sysctl -n debug.phx_gfxoff 2>/dev/null || true)
   case "$cur" in 0|1) ;; *) return 0 ;; esac
   prof="$1"
@@ -1116,7 +1116,7 @@ always_on_pending() {
   if [ "$(conf_get gpu_ip_pg 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_ip_pg.on" ]; then
     return 0
   fi
-  if [ "$(conf_get gpu_gfxoff 1)" = 1 ] && [ ! -f "$STATE_DIR/gpu_gfxoff.profile" ]; then
+  if [ "$(conf_get gpu_gfxoff 0)" = 1 ] && [ ! -f "$STATE_DIR/gpu_gfxoff.profile" ]; then
     if [ "$_mode" != normal ] || [ "$(conf_get ac_gfxoff 1)" = 1 ]; then
       return 0
     fi
@@ -1321,7 +1321,7 @@ case "${1:-}" in
       echo "note: $STATE_DIR is not readable (re-run with sudo for live conf/state/log)"
     fi
     echo "state=$(cur_state) source=$(power_source) lpm=$(lpm_state) display=$(display_status) hibernate_count=$(hibernate_count) kill_switch=$([ -e "$STATE_DIR/off" ] && echo on || echo off)"
-    echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 1) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1) cpu_cpb=$(conf_get cpu_cpb 0) cpu_stapm=$(conf_get cpu_stapm 0)"
+    echo "conf: rate=$(conf_get rate 0) battery_hz=$(conf_get battery_hz 60) defer=$(conf_get defer 1) awdl=$(conf_get awdl 0) lw_audiomxd=$(conf_get lw_audiomxd 1) gpu_cg=$(conf_get gpu_cg 1) gpu_gfxoff=$(conf_get gpu_gfxoff 0) gpu_ip_pg=$(conf_get gpu_ip_pg 1) dcn_lp=$(conf_get dcn_lp 1) dcn_pg=$(conf_get dcn_pg 1) drr=$(conf_get drr 1) gpu_smu=$(conf_get gpu_smu 1) dark_smu=$(conf_get dark_smu 1) vbl_unstaged=$(conf_get vbl_unstaged 1) cpu_cc6=$(conf_get cpu_cc6 1) cpu_epp=$(conf_get cpu_epp 1) cpu_cppc_cap=$(conf_get cpu_cppc_cap 1) cpu_cpb=$(conf_get cpu_cpb 0) cpu_stapm=$(conf_get cpu_stapm 0)"
     echo "smu_targets: save=$(conf_get bat_gfx_mhz 400)/$(conf_get bat_fclk_mhz 400)/$(conf_get bat_soc_mhz 400) dark=$(conf_get dark_gfx_mhz 400)/$(conf_get dark_fclk_mhz 400)/$(conf_get dark_soc_mhz 400) ac=$(conf_get ac_gfx_mhz 2700)/$(conf_get ac_fclk_mhz 1600)/$(conf_get ac_soc_mhz 1200)"
     echo "cpu_thermal_targets: cpb(save=$(conf_get bat_cpb 0) dark=$(conf_get dark_cpb 0) ac=$(conf_get ac_cpb 1)) stapm_mw(save=$(conf_get bat_stapm_mw 15000) dark=$(conf_get dark_stapm_mw 12000) ac=$(conf_get ac_stapm_mw 0))"
     [ -f "$STATE_DIR/gpu_cg.kernel" ] && echo "gpu_cg_kernel=1 (debug.phx_cgpg=$(sysctl -n debug.phx_cgpg 2>/dev/null || echo ?))"

@@ -331,7 +331,7 @@ defer=1
 awdl=0
 lw_audiomxd=1
 gpu_cg=1
-gpu_gfxoff=1
+gpu_gfxoff=0
 ac_gfxoff=1
 ac_gfxoff_delay_ms=80
 bat_gfxoff_delay_ms=50
@@ -381,7 +381,7 @@ EOF
     # Add any newly introduced keys without overwriting existing user preferences
     local kv k
     for kv in \
-      "gpu_cg=1" "gpu_gfxoff=1" "ac_gfxoff=1" \
+      "gpu_cg=1" "gpu_gfxoff=0" "ac_gfxoff=1" \
       "ac_gfxoff_delay_ms=80" "bat_gfxoff_delay_ms=50" \
       "gpu_ip_pg=1" "dcn_lp=1" "dcn_pg=1" \
       "vbl_idle_coalesce=1" "drr=1" "drr_min_hz=48" \
