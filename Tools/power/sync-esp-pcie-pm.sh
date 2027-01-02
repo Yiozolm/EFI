@@ -10,6 +10,7 @@
 #   sudo sh Tools/power/sync-esp-pcie-pm.sh --step2       # + GPP6/WLAN LTR (<03100310>) & 8B pci-l1pm-control (150us T_PON)
 #   sudo sh Tools/power/sync-esp-pcie-pm.sh --nvme-step1  # + GPP8/NVME CLKREQ# (<02010000>) [only after WLAN passes]
 #   sudo sh Tools/power/sync-esp-pcie-pm.sh --nvme-step2  # + GPP8/NVME LTR & 8B pci-l1pm-control [only after nvme-step1 passes]
+#   sudo sh Tools/power/sync-esp-pcie-pm.sh --nvme-rollback  # GPP8/NVME back to baseline L1 (<02000000>); GPP6/WLAN stays as it is
 #   sudo sh Tools/power/sync-esp-pcie-pm.sh --rollback    # restore baseline L1 (<02000000>) on GPP6/WLAN/GPP8/NVME
 #   sh Tools/power/sync-esp-pcie-pm.sh --test-file <plist> <mode>  # offline dry-test against a non-ESP plist copy
 set -eu
@@ -27,9 +28,9 @@ else
 fi
 
 case "$MODE" in
-  --step1|--step2|--nvme-step1|--nvme-step2|--rollback) ;;
+  --step1|--step2|--nvme-step1|--nvme-step2|--nvme-rollback|--rollback) ;;
   *)
-    echo "Usage: sudo sh $0 --step1 | --step2 | --nvme-step1 | --nvme-step2 | --rollback" >&2
+    echo "Usage: sudo sh $0 --step1 | --step2 | --nvme-step1 | --nvme-step2 | --nvme-rollback | --rollback" >&2
     echo "       sh $0 --test-file <copy-of-config.plist> <mode>" >&2
     exit 1
     ;;
@@ -109,6 +110,9 @@ elif mode == "--nvme-step2":
         "pci-max-latency": LTR_314MS,
         "pci-l1pm-control": L1PM_NVME,
     }
+elif mode == "--nvme-rollback":
+    dp[GPP8] = {"pci-aspm-default": ASPM_L1}
+    dp[NVME] = {"pci-aspm-default": ASPM_L1}
 elif mode == "--rollback":
     dp[GPP6] = {"pci-aspm-default": ASPM_L1}
     dp[WLAN] = {"pci-aspm-default": ASPM_L1}
@@ -174,4 +178,8 @@ echo "Backed up live ESP config.plist to: $BAK/config.plist"
 
 patch_plist "$ESP_CFG" "$MODE"
 echo "DONE ($MODE). Reboot and verify live ioreg + stability before advancing to the next step."
-echo "Rollback command (or fallback USB EFI): sudo sh Tools/power/sync-esp-pcie-pm.sh --rollback"
+case "$MODE" in
+  --nvme-*) BACK=--nvme-rollback ;;
+  *) BACK=--rollback ;;
+esac
+echo "Rollback command (or fallback USB EFI): sudo sh Tools/power/sync-esp-pcie-pm.sh $BACK"

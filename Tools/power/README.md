@@ -84,4 +84,4 @@ sudo bash Tools/power/tune-macos-power.sh --apply
 3. **电池/插电 CPU CPB 睿频控制与 SMU 功耗墙（`AMDRyzenCPUPowerManagement` 3.52.1，已落地实测通过）**
    * `redmibook-amd-cpu-pm` 已内置 `pmtable`（`0x004C0007` 分域遥测）、`cpb [0|1]` 与 `stapm [5000..65000|--nowait]`，并在 `battery-saver-agent` 中提供默认 opt-in 配置（`cpu_cpb=0`/`cpu_stapm=0`）与 S4 唤醒自动重同步。
 4. **`GPP8/NVME`（KIOXIA BG5 启动盘）PCIe ASPM L1.2 分步验证**
-   * `GPP6/WLAN` L1.2 已稳定转正；待日常 S4 跑稳后，可通过 `Tools/power/sync-esp-pcie-pm.sh --nvme-step1` → `--nvme-step2` 谨慎分步测试启动盘 `CLKREQ#` + LTR + ASPM L1.2。
+   * `GPP6/WLAN` L1.2 已稳定转正；待日常 S4 跑稳后，可通过 `Tools/power/sync-esp-pcie-pm.sh --nvme-step1` → `--nvme-step2` 谨慎分步测试启动盘 `CLKREQ#` + LTR + ASPM L1.2；只撤回 NVMe 用 `--nvme-rollback`（`--rollback` 会连 WLAN 一起撤回）。
