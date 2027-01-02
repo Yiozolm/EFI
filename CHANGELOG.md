@@ -4,6 +4,25 @@ All notable changes to the **Redmi Book Pro 15 2023 (Ryzen 7 7840HS)** OpenCore 
 
 ---
 
+## 2027-01-02 — No More Lid-Closed S4 Wakes (`SSDT-BATT-FULL`), NVMe-Only ASPM Rollback & Roadmap v2.4
+
+### ACPI, Battery & S4 Hibernation
+- **Stopped `powerd` from waking the closed laptop out of S4** (`ab90372`): On AC the machine had entered S4 76 times in one night, writing a ~1.3 GB image each time. Two alarms caused it:
+  - `GaugingMitigationActions` (every 5 min): the EC ends the charge below the full capacity, so `FullyCharged` was never set. Added `SSDT-BATT-FULL.{dsl,aml}` with DSDT rename `BATT _BST → XBST`: on AC, neither charging nor discharging and at 95 % or more, the remaining capacity is reported as the full one (Darwin only). macOS then shows 100 % for a real 95–100 % until the charger is unplugged.
+  - `CSPNEvaluation` (about 2 h after going to sleep, not covered by `pmset powernap 0`): feature flag `powerd/CoreSmartPowerNap` is turned off.
+  - Both are installed or taken back with `Tools/power/sync-esp-s4-alarms.sh` (`--apply` / `--rollback` / `--status`).
+  - Verified live on macOS Tahoe 26.7.3 (`25G342`): one uninterrupted S4 of **2 h 53 min** on AC with the lid closed, and `3701/3850 mAh` without charge current reported as full within a minute. One alarm remains: Calendar's travel-time refresh, due about 7.4 h after going to sleep.
+- **Battery S4 retested**: 13 min of S4 wholly on battery resumed normally (`1.3 s`). The single case of 2027-01-01, where the power button did nothing on battery until AC was plugged in, did not come back in this test; its cause was not found and testing ended there.
+
+### Power Toolkit (`Tools/power/`)
+- **Added `sync-esp-pcie-pm.sh --nvme-rollback`** (`71b3420`): takes back only the `GPP8`/`NVME` steps, while `--rollback` also removes the live `GPP6/WLAN` L1.2 settings. The NVMe L1.2 steps themselves have not been run on the machine yet.
+- **Corrected the DCN power domain labels in `edp-dsc120-test.py`** (`71b3420`): comments only.
+
+### Roadmap
+- **`NEXT-STAGE-ROADMAP-AND-UNIXNU-REF.md` v2.4**: step-by-step test plan (§9) with the live results of rounds 1–4. The dark panel (`debug.phxfb_dark_blank`) passed 20 display sleeps and 5 min dark, but saves only about `0.05 W` of `6.8 W`, within measurement noise, so it stays off. External HDMI output and NVMe L1.2 are still untested. The `nullarc` side of this work is not published yet.
+
+---
+
 ## 2027-01-01 — AMD CPB & Phoenix SMU STAPM/PPT Thermal Control
 
 - **CPU boost (`CPB`) & mobile APU power-wall (`STAPM` / Fast / Slow PPT) control** (`9d64454`): Extended `Tools/power/amd-cpu-pm.c` with `cpb [0|1]` (`AMDRyzenCPUPowerManagement` sel 11 16 B read / sel 12 all-core `MSR 0xC0010015[25]` write + readback) and `stapm [5000..65000|--nowait]` (sel 62/36 + Phoenix PM Table `0x004C0007` live read / sel 41 RSMU `0x31/0x32/0x33` write + readback with `5..65 W` guardrails). Wired opt-in per-mode `CPB`/`STAPM` profiles (`cpu_cpb=0`, `cpu_stapm=0` by default to preserve `Fn+K` and S4) into `battery-saver-agent.sh` and `tune-macos-power.sh` with STT-drift-proof `fast_lim_mw` restore capture, `Fn+K` Quiet (`<=20 W`) no-raise preservation, same-value deduplication, and S4 post-wake cache reset. Verified 3/3 PASS via `bisect-power-knobs.sh` on Ryzen 7 7840HS (`stapm_15w` held `15.00 W / 51.3°C` under full APU load with `0 mW` restore drift).

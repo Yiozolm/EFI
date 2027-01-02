@@ -95,6 +95,7 @@ This saves your values to `.git/info/smbios.plist` (untracked), configures a git
 | `SSDT-USBX.aml` | USB power properties (5100 mA supply / 3000 mA per-port, Apple `_DSM` UUID guarded) |
 | `SSDT-PCI-PM.aml` | Darwin-only (`_OSI("Darwin")`) disable of unused/orphan PCIe devices (`GP17.MP2C`, `GP19.XHC4`, `GP17.HDAU`, `GP17.ACP`) with Apple `_DSM` UUID check (`GPP7.DEV0` active for `RealtekCardReader`, `GP17.XHC1` active for built-in webcam) |
 | `SSDT-BATT-BIX.aml` + `BATT _BIX → XBIX` | Exposes real battery cycle count (`EC0.BTCC`) in `BATT._BIX[8]` under Darwin |
+| `SSDT-BATT-FULL.aml` + `BATT _BST → XBST` | Reports a full battery on AC once the EC has ended the charge at 95 % or more (Darwin only), so `powerd` sets no 5-minute wake alarm and a closed laptop stays in S4 |
 | `SSDT-FN-KEYS.aml` + `EC0 _Q24 → XQ24`, `SVRP → XVRP` | Restores `Fn+K` performance mode cycling (Quiet 15W / Balanced 45W / Turbo 54W via `WMID.EV20` + `HPTC`) and fixes OEM `EC0.SVRP` `AE_AML_BUFFER_LIMIT` bug under Darwin |
 
 ### Enabled Kexts (`EFI/OC/Kexts/`)
@@ -221,6 +222,7 @@ Always keep a known-good backup EFI on a USB stick before updating your internal
 - Disable SDMA0 engine start (`mesboot`): `sudo touch /Users/Shared/gpu/phxboot-no-sdma`
 - Pause battery saver daemon & restore all power knobs: `sudo touch /private/var/db/redmibook-power/off`
 - Roll back S4 hibernation settings on live ESP: `sudo bash Tools/power/sync-esp-phase3a-s4.sh --rollback`
+- Take back the lid-closed wake fix (`SSDT-BATT-FULL`, `CoreSmartPowerNap` off) on live ESP: `sudo sh Tools/power/sync-esp-s4-alarms.sh --rollback`
 - Uninstall `nullarc`: `sudo ./uninstall.sh` (from `nullarc` folder), then disable `PhxBringup.kext`
 
 **OpenCore `boot-args` kill switches**:
